@@ -29,15 +29,24 @@ Send me a <b>song number, title or lyrics</b>, or type /help for instructions.
 
 community_disabled = "Communities are currently unavailable."
 
-community_join = """
-⛪️ <b>You have joined a new Community!</b> ⛪️
-
-Others are also searching for <b>{title}</b>! We have automatically formed a <i>Community</i>, making it easy to share songs with everyone.
-
-You'll see a <i>"Send to Community"</i> option when you search for songs, and will receive songs sent by people in the same <i>Community</i>.
-
-Use /leave to exit the <i>Community</i>. Communities automatically expire after a period of inactivity.
-"""
+community_invitation = (
+    "Others are looking up {title} too. Join this Community to share and receive songs. "
+    "Other members can see your Telegram display name."
+)
+community_joined = (
+    "You joined the Community for {title}. Look up a song to share it with the Community. "
+    "Use /leave to leave. Communities automatically expire after a period of inactivity."
+)
+community_join_button = "Join Community"
+community_members_button = "View Community Members"
+community_join_alerts = {
+    "expired": "This invitation has expired.",
+    "unavailable": "This invitation is no longer available.",
+    "already_joined": "You’re already in this Community.",
+    "other_community": "You’re already in another Community. Use /leave to leave it first.",
+}
+community_private_chat = "Open your private chat with the bot to use Community."
+community_stale_button = "This Community has ended or you’re no longer a member."
 
 group_not_in_community = "<i>You are currently not in a Community</i>"
 
@@ -45,17 +54,15 @@ group_left = "<i>You have left the Community</i>"
 
 group_sent_caption = "\n\n<i>Sent by {name}. Use /leave to exit the Community.</i>"
 
-group_send_expired = "This Community has ended"
 
 group_send_already = "Someone in your Community already shared this song."
 
 group_send_nobody = "No one else is in your Community right now."
 
-group_closed = "This Community has ended because no other members remain."
 
 group_send_done = "Sent to {n} member{s}"
-group_send_button = "📢 Send to Community"
-group_send_sending = "📤 Sending to Community…"
+group_send_button = "📢 Send to Community · {n} other{s}"
+group_send_sending = "📤 Sending to {n}…"
 group_send_sent = "✅ Sent to {n} member{s}"
 
 # Stale or invalid callback buttons.

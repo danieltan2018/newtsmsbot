@@ -232,11 +232,25 @@ async def send_link_buttons(update: Update, links, source, song_number) -> None:
     )
 
 
+def community_send_label(count):
+    return templates.group_send_button.format(n=count, s="" if count == 1 else "s")
+
+
+def community_markup(group_id, song_number, recipient_count, *, show_roster=True):
+    token = groups.community_token(group_id)
+    keyboard = [[InlineKeyboardButton(
+        community_send_label(recipient_count), callback_data=f"CS {token} {song_number}"
+    )]]
+    if show_roster:
+        keyboard.append([InlineKeyboardButton(templates.community_members_button, callback_data=f"CM {token}")])
+    return keyboard
+
+
 async def send_song(
     update: Update, context: ContextTypes.DEFAULT_TYPE, song_number, dbUser, event, request
 ) -> None:
     active_group_id = (
-        groups.get_active_group(update.effective_user.id, dbUser) if COMMUNITY_ENABLED else None
+        groups.get_active_group(update.effective_user.id, dbUser) if COMMUNITY_ENABLED and update.effective_chat.type == constants.ChatType.PRIVATE else None
     )
     title = TITLES[song_number]
     lyrics = SONGS[song_number]
@@ -249,9 +263,11 @@ async def send_song(
     if lyrics.count("\n\n") > 0:
         keyboard.extend(make_button(song_number, True, "PPT", "💻 Generate PowerPoint"))
         keyboard.extend(make_button(song_number, True, "EXPLAIN", "💭 Explain Song"))
-    keyboard.extend(
-        make_button(song_number, active_group_id is not None, "GROUP_SEND", templates.group_send_button)
-    )
+    if active_group_id:
+        group = groups.community_snapshot(active_group_id, update.effective_user.id)
+        if group:
+            keyboard.extend(community_markup(active_group_id, song_number, len(group["users"]) - 1,
+                                             show_roster=group.get("opt_in", False)))
     await update.effective_chat.send_message(
         text=lyrics, parse_mode=constants.ParseMode.HTML,
         link_preview_options=NO_PREVIEW,
@@ -265,7 +281,7 @@ async def send_song(
     # have all been sent. SONG callbacks record only the song number.
     response = song_number if event == "CALLBACK" else f"{song_number} {title}"
     saveLog(update.effective_user, event, request, response)
-    if COMMUNITY_ENABLED:
+    if COMMUNITY_ENABLED and update.effective_chat.type == constants.ChatType.PRIVATE:
         await groups.process_search_event(context, saveLog, update.effective_user, song_number, active_group_id)
 
 
@@ -436,16 +452,14 @@ CALLBACK_LOOKUP = {
     "VIDEO": VIDEOS,
     "PPT": SONGS,
     "EXPLAIN": SONGS,
-    "GROUP_SEND": SONGS,
 }
 
 
-async def update_community_button(query, song_number, text):
+async def update_community_button(query, callback, text):
     message = getattr(query, "message", None)
     markup = getattr(message, "reply_markup", None)
     if not markup:
         return
-    callback = f"GROUP_SEND {song_number}"
     if not any(button.callback_data == callback for row in markup.inline_keyboard for button in row):
         return
     keyboard = [
@@ -459,10 +473,11 @@ async def update_community_button(query, song_number, text):
             connect_timeout=2, read_timeout=2, write_timeout=2, pool_timeout=2,
         )
     except TelegramError:
-        logger.warning("Could not update Community button song=%s", song_number)
+        logger.warning("Could not update Community send button")
 
 
-async def group_send(update: Update, context: ContextTypes.DEFAULT_TYPE, user, dbUser, song_number) -> None:
+async def group_send(update: Update, context: ContextTypes.DEFAULT_TYPE, user, dbUser,
+                     song_number, token) -> None:
     query = update.callback_query
     if not COMMUNITY_ENABLED:
         await query.answer(text=templates.community_disabled, show_alert=True)
@@ -478,9 +493,11 @@ async def group_send(update: Update, context: ContextTypes.DEFAULT_TYPE, user, d
                         {**community_context, "status": "blocked", "reason": reason, **details})
         await query.answer(text=text, show_alert=True)
 
-    if active_group_id is None:
-        await blocked("NOT_IN_COMMUNITY", templates.group_send_expired)
+    if active_group_id is None or groups.community_token(active_group_id) != token:
+        community_context.clear()
+        await blocked("NOT_IN_COMMUNITY", templates.community_stale_button)
         return
+    callback = f"CS {token} {song_number}"
     # Build the message (escaped) before marking the song as sent, so a
     # failure here can never leave the song permanently "already sent".
     lyrics = SONGS[song_number] + templates.group_sent_caption.format(
@@ -492,10 +509,8 @@ async def group_send(update: Update, context: ContextTypes.DEFAULT_TYPE, user, d
         return
     recipients = members - {user.id}
     if not recipients:
-        closed = groups.close_if_single_member(user.id, active_group_id)
-        await blocked("NO_RECIPIENTS",
-                      templates.group_closed if closed else templates.group_send_nobody,
-                      community_closed=closed)
+        await blocked("NO_RECIPIENTS", templates.group_send_nobody, community_closed=False)
+        await update_community_button(query, callback, community_send_label(0))
         return
 
     # Counts describe the membership snapshot, not confirmed delivery.
@@ -537,22 +552,76 @@ async def group_send(update: Update, context: ContextTypes.DEFAULT_TYPE, user, d
             return False
         return True
 
-    await update_community_button(query, song_number, templates.group_send_sending)
+    await update_community_button(query, callback, templates.group_send_sending.format(n=len(recipients)))
     delivered = sum(await asyncio.gather(*(send_to_member(m) for m in sorted(recipients))))
     if delivered == 0:
         groups.unmark_sent(active_group_id, song_number)
-    label = (templates.group_send_sent.format(n=delivered, s="" if delivered == 1 else "s")
-             if delivered else templates.group_send_button)
-    await update_community_button(query, song_number, label)
+    if delivered:
+        label = templates.group_send_sent.format(n=delivered, s="" if delivered == 1 else "s")
+    else:
+        group = groups.community_snapshot(active_group_id, user.id)
+        label = community_send_label(len(group.get("users", set()) - {user.id}))
+    await update_community_button(query, callback, label)
     try:
         await query.answer(text=templates.group_send_done.format(n=delivered, s="" if delivered == 1 else "s"))
     except TelegramError:
         # An expired callback toast must not suppress the broadcast invitation.
         logger.warning("Could not answer Community callback song=%s", song_number)
-    # A broadcast song is the invitation: people who look it up now join.
-    await groups.invite_recent_searchers(
-        context, saveLog, active_group_id, song_number, exclude=members
-    )
+    if delivered:
+        await groups.invite_recent_searchers(
+            context, saveLog, active_group_id, song_number, exclude=members
+        )
+
+
+def community_roster_messages(names):
+    count = len(names) + 1
+    text = f"{count} member{'s' if count != 1 else ''} · You"
+    width = len(text)
+    for name in names:
+        # Keep whole names together and account for non-BMP Unicode characters.
+        added_width = 2 + len(name.encode("utf-16-le")) // 2
+        if width + added_width > 3800:
+            yield text
+            text, width = name, added_width - 2
+        else:
+            text += f", {name}"
+            width += added_width
+    yield text
+
+
+async def community_callback(update, context, user, db_user, action, arg):
+    query = update.callback_query
+    chat = update.effective_chat
+    if not COMMUNITY_ENABLED:
+        await query.answer(text=templates.community_disabled, show_alert=True)
+    elif not chat or chat.type != constants.ChatType.PRIVATE or chat.id != user.id:
+        await query.answer(text=templates.community_private_chat, show_alert=True)
+    elif action == "CJ":
+        await groups.accept_invitation(query, saveLog, user, arg)
+    elif action == "CS":
+        token, _, song_number = arg.partition(" ")
+        if song_number not in SONGS:
+            await query.answer(text=templates.callback_missing, show_alert=True)
+        else:
+            await group_send(update, context, user, db_user, song_number, token)
+    elif action == "CM":
+        group_id = groups.get_active_group(user.id, db_user)
+        group = {}
+        if group_id and groups.community_token(group_id) == arg:
+            group = groups.community_snapshot(group_id, user.id)
+        if not group.get("opt_in"):
+            await query.answer(text=templates.community_stale_button, show_alert=True)
+            return
+        try:
+            await query.answer()
+        except TelegramError:
+            logger.warning("Could not answer Community roster callback")
+        names = await groups.community_member_names(group["users"] - {user.id})
+        for text in community_roster_messages(names):
+            await chat.send_message(text, protect_content=True)
+    else:
+        # Pre-rollout buttons don't identify their original Community.
+        await query.answer(text=templates.callback_invalid, show_alert=True)
 
 
 async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -567,6 +636,9 @@ async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     action, _, arg = (query.data or "").partition(" ")
+    if action in {"CJ", "CM", "CS", "GROUP_SEND"}:
+        await community_callback(update, context, user, dbUser, action, arg)
+        return
     lookup = CALLBACK_LOOKUP.get(action)
     if lookup is None:
         await query.answer(text=templates.callback_invalid, show_alert=True)
@@ -575,10 +647,6 @@ async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if arg not in lookup:
         await query.answer(text=templates.callback_missing, show_alert=True)
         saveLog(user, "CALLBACK_MISSING", query.data, None)
-        return
-
-    if action == "GROUP_SEND":
-        await group_send(update, context, user, dbUser, arg)  # answers the query itself
         return
 
     # Keep the legacy action-log ordering. VIDEO and EXPLAIN show their toast
@@ -650,6 +718,8 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             what = (update.callback_query.data if update.callback_query
                     else getattr(update.effective_message, "text", None))
+            if update.callback_query and (what or "").partition(" ")[0] in {"CJ", "CM", "CS"}:
+                what = what.partition(" ")[0]
             saveLog(update.effective_user, "ERROR", (what or "")[:200],
                     f"{type(context.error).__name__}: {str(context.error)[:150]} -> {notified}")
         except Exception:

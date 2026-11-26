@@ -8,7 +8,7 @@ A serverless Telegram bot for church members to search for song lyrics, musical 
 - **Worship Media**: On-demand delivery of sheet music scores, piano/choral MP3s, chords, and choir video links.
 - **PowerPoint Generation**: Generates projection-ready `.pptx` lyric slides on the fly.
 - **AI Song Explanations**: Devotional insights and theological context powered by Google Gemini.
-- **Communities**: Real-time co-worship groups formed when users browse songs together, featuring song broadcasting, invitation windows, and auto-rollover.
+- **Communities**: Opt-in co-worship groups offered when users look up the same song together, featuring song broadcasting, invitation windows, and auto-rollover.
 
 ## Architecture & Stack
 

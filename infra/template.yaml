@@ -228,6 +228,9 @@ Resources:
                   - !Sub "${LogsTable.Arn}/index/*"
                   - !GetAtt GroupsTable.Arn
                   - !GetAtt RecentsTable.Arn
+              - Effect: Allow
+                Action: dynamodb:BatchGetItem
+                Resource: !GetAtt UsersTable.Arn
         - PolicyName: logs
           PolicyDocument:
             Version: "2012-10-17"

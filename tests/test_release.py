@@ -43,7 +43,7 @@ def test_search_with_community_off_preserves_hit_log(release):
     asyncio.run(lf.search(update, ctx))
     assert ("SEARCH_HIT", "28", f"TSMS 28 {lf.TITLES['TSMS 28']}") in logs
     buttons = update.effective_chat.send_message.call_args_list[0].kwargs["reply_markup"]
-    assert all(not b.callback_data.startswith("GROUP_SEND ") for row in buttons.inline_keyboard for b in row)
+    assert all(not b.callback_data.startswith(("CS ", "CM ")) for row in buttons.inline_keyboard for b in row)
     lf.groups.get_active_group.assert_not_called()
     lf.groups.process_search_event.assert_not_called()
 
@@ -201,3 +201,81 @@ def test_ptb_processes_consecutive_warm_invocations(monkeypatch):
         asyncio.run(lf.tg_bot_main(application, event))
     assert calls.count("sendMessage") == 2
     assert logs == [("START", None, None)] * 2
+
+
+def test_community_round_trip_uses_real_telegram_request_serialization(dynamo, monkeypatch):
+    from urllib.parse import parse_qs
+
+    from telegram import Update
+    from test_groups import register
+
+    register(dynamo, 1, 2, 3)
+    monkeypatch.setattr(lf, "COMMUNITY_ENABLED", True)
+    calls = []
+
+    def respond(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+        calls.append((method, params))
+        if method == "getMe":
+            result = {"id": 123, "is_bot": True, "first_name": "Bot", "username": "test_bot"}
+        elif method == "answerCallbackQuery":
+            result = True
+        else:
+            result = {"message_id": len(calls), "date": 0,
+                      "chat": {"id": int(params["chat_id"]), "type": "private"},
+                      "text": params.get("text", "")}
+        return httpx.Response(200, json={"ok": True, "result": result})
+
+    request = HTTPXRequest(httpx_kwargs={"transport": httpx.MockTransport(respond)})
+    application = Application.builder().bot(ExtBot("1:test", request=request)).build()
+    application.add_handler(lf.MessageHandler(lf.filters.TEXT, lf.search))
+    application.add_handler(lf.CallbackQueryHandler(lf.answer_callback))
+
+    def message(uid, message_id):
+        return {"message_id": message_id, "date": 0, "chat": {"id": uid, "type": "private"},
+                "from": {"id": uid, "is_bot": False, "first_name": f"User {uid}"}, "text": "28"}
+
+    async def tap(uid, message_id, button, markup=None):
+        original = message(uid, message_id)
+        if markup:
+            original["reply_markup"] = markup
+        update = {"update_id": message_id + uid, "callback_query": {
+            "id": str(message_id + uid), "chat_instance": str(uid), "data": button["callback_data"],
+            "from": original["from"], "message": original,
+        }}
+        await application.process_update(Update.de_json(update, application.bot))
+
+    async def process():
+        async with application:
+            for uid in (1, 2, 3):
+                update = {"update_id": uid, "message": message(uid, uid)}
+                await application.process_update(Update.de_json(update, application.bot))
+            invitations = [(params["chat_id"], json.loads(params["reply_markup"])["inline_keyboard"][0][0])
+                           for method, params in calls
+                           if method == "sendMessage" and params.get("text", "").startswith("Others are looking up")]
+            assert sorted(uid for uid, _ in invitations) == ["1", "2", "3"]
+            assert all("group" not in lf.getDbUser(NS(id=uid))["Item"] for uid in (1, 2, 3))
+            for uid, button in invitations[:2]:
+                await tap(int(uid), 10, button)
+            await application.process_update(Update.de_json(
+                {"update_id": 20, "message": message(1, 20)}, application.bot))
+            latest = [params for method, params in calls if method == "sendMessage"][-1]
+            markup = json.loads(latest["reply_markup"])
+            send, roster = [row[0] for row in markup["inline_keyboard"][-2:]]
+            assert send["text"] == "📢 Send to Community · 1 other"
+            await tap(1, 20, roster, markup)
+            await tap(1, 22, send, markup)
+
+    asyncio.run(process())
+    edits = [params for method, params in calls if method == "editMessageText"]
+    assert len(edits) == 2
+    assert edits[0]["text"] == edits[1]["text"]
+    assert all("View Community Members" in params["reply_markup"] for params in edits)
+    assert any(method == "sendMessage" and params["chat_id"] == "1" and
+               params.get("text") == "2 members · You, User 2" for method, params in calls)
+    received = [params for method, params in calls if method == "sendMessage"
+                and "Sent by User 1" in params.get("text", "")]
+    assert [params["chat_id"] for params in received] == ["2"]
+    assert all(len(button.callback_data.encode()) <= 64
+               for song in lf.SONGS for row in lf.community_markup("example-group", song, 1) for button in row)

@@ -10,7 +10,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 import groups
 import lambda_function as lf
 import templates
-from test_groups import SONG, active_group, db_user, make_ctx, register, search, user
+from test_groups import SONG, accept_new_invitations, active_group, db_user, make_ctx, register, search, user
 
 REAL_SAVE_LOG = lf.saveLog
 
@@ -35,10 +35,19 @@ def enable_community(monkeypatch):
     monkeypatch.setattr(lf, "saveLog", lambda *a: None)
 
 
+def send_to_community(update, context, sender, account, song):
+    token = groups.community_token(account.get("Item", {}).get("group", "missing"))
+    return lf.group_send(update, context, sender, account, song, token)
+
+
+def send_button(dynamo, count=2):
+    return lf.community_markup(active_group(dynamo, 1), SONG, count)[0][0]
+
+
 def run_send(dynamo, ctx, sender_id, song=SONG):
     query = FakeQuery()
     update = SimpleNamespace(callback_query=query)
-    asyncio.run(lf.group_send(update, ctx, user(sender_id), db_user(dynamo, sender_id), song))
+    asyncio.run(send_to_community(update, ctx, user(sender_id), db_user(dynamo, sender_id), song))
     return query.answers[-1]
 
 
@@ -74,6 +83,8 @@ def test_broadcast_invites_searchers_of_another_edition_and_preserves_payload(dy
     text, alert = run_send(dynamo, community, 1, "HGG 500")
     assert text == "Sent to 2 members" and not alert
     assert all(body.startswith("HGG 500") for uid, body in community.bot.sent if uid in (2, 3))
+    assert active_group(dynamo, 9) is None
+    accept_new_invitations(community)
     assert active_group(dynamo, 9) == active_group(dynamo, 1)
     assert search(dynamo, community, 10, "TSMS 579") == active_group(dynamo, 1)
     sends = [(req, resp) for event, req, resp in rows if event == "COMMUNITY_SEND"]
@@ -92,11 +103,11 @@ def test_failed_broadcast_can_retry_using_another_edition(dynamo, community):
 def test_not_in_community(dynamo):
     register(dynamo, 7)
     text, alert = run_send(dynamo, make_ctx(), 7)
-    assert text == templates.group_send_expired and alert
+    assert text == templates.community_stale_button and alert
 
 
 @pytest.mark.parametrize("already_sent", [False, True])
-def test_lone_member_send_closes_community(dynamo, community, monkeypatch, already_sent):
+def test_lone_member_send_keeps_community(dynamo, community, monkeypatch, already_sent):
     gid = active_group(dynamo, 1)
     if already_sent:
         run_send(dynamo, community, 1)
@@ -106,41 +117,13 @@ def test_lone_member_send_closes_community(dynamo, community, monkeypatch, alrea
     rows = []
     monkeypatch.setattr(lf, "saveLog", lambda u, e, req, resp: rows.append((e, req, resp)))
     text, alert = run_send(dynamo, community, 1)
-    assert text == templates.group_closed and alert
-    assert active_group(dynamo, 1) is None
-    assert "Item" not in dynamo.Table("test_groups").get_item(Key={"id": gid})
+    assert text == templates.group_send_nobody and alert
+    assert active_group(dynamo, 1) == gid
     assert community.bot.sent == []
     assert rows == [("COMMUNITY_SEND", SONG, {
         "community_id": gid, "status": "blocked", "reason": "NO_RECIPIENTS",
-        "community_closed": True,
+        "community_closed": False,
     })]
-
-
-@pytest.mark.parametrize("already_sent", [False, True])
-def test_join_wins_against_lone_member_closure(dynamo, community, monkeypatch, already_sent):
-    gid = active_group(dynamo, 1)
-    if already_sent:
-        run_send(dynamo, community, 1)
-        community.bot.sent.clear()
-    groups.leave_group(2, gid)
-    groups.leave_group(3, gid)
-    real_close = groups.close_if_single_member
-
-    def joined_before_close(uid, group_id):
-        assert groups._add_to_group(2, gid)
-        return real_close(uid, group_id)
-
-    monkeypatch.setattr(groups, "close_if_single_member", joined_before_close)
-    text, alert = run_send(dynamo, community, 1)
-    assert text == templates.group_send_nobody and alert
-    assert active_group(dynamo, 1) == active_group(dynamo, 2) == gid
-    # The failed close must neither claim a new song nor unclaim an old one.
-    text, alert = run_send(dynamo, community, 1)
-    if already_sent:
-        assert text == templates.group_send_already and alert
-        assert community.bot.sent == []
-    else:
-        assert text == "Sent to 1 member" and not alert
 
 
 def test_member_who_blocked_the_bot_is_dropped(dynamo, community):
@@ -163,7 +146,7 @@ def test_all_deliveries_failing_unmarks_the_song(dynamo, community):
 def test_name_is_html_escaped(dynamo, community):
     q = FakeQuery()
     sender = SimpleNamespace(id=1, full_name="Tom <3 & Co", username=None)
-    asyncio.run(lf.group_send(SimpleNamespace(callback_query=q), community, sender, db_user(dynamo, 1), SONG))
+    asyncio.run(send_to_community(SimpleNamespace(callback_query=q), community, sender, db_user(dynamo, 1), SONG))
     assert "Tom &lt;3 &amp; Co" in community.bot.sent[0][1]
 
 
@@ -186,7 +169,7 @@ def test_attempt_rows_use_existing_schema_and_no_recipient_lookups(dynamo, commu
     monkeypatch.setattr(groups, "table", tracked_table)
     sender = SimpleNamespace(id=1, full_name="Sender Name", username="sender")
     update = SimpleNamespace(update_id=500, callback_query=FakeQuery())
-    asyncio.run(lf.group_send(update, community, sender, db_user(dynamo, 1), SONG))
+    asyncio.run(send_to_community(update, community, sender, db_user(dynamo, 1), SONG))
     rows = dynamo.Table("test_logs").scan()["Items"]
     assert len(rows) == 3  # one send + one receive attempt per other member
     assert user_reads == []
@@ -272,7 +255,7 @@ def test_expired_callback_does_not_prevent_invitation(dynamo, community, monkeyp
     query.answer = AsyncMock(side_effect=BadRequest("query too old"))
     invite = AsyncMock(return_value=0)
     monkeypatch.setattr(groups, "invite_recent_searchers", invite)
-    asyncio.run(lf.group_send(SimpleNamespace(callback_query=query), community, user(1), db_user(dynamo, 1), SONG))
+    asyncio.run(send_to_community(SimpleNamespace(callback_query=query), community, user(1), db_user(dynamo, 1), SONG))
     assert {uid for uid, _ in community.bot.sent} == {2, 3}
     invite.assert_awaited_once()
 
@@ -283,7 +266,7 @@ def test_simultaneous_broadcasts_have_one_winner(dynamo, community, monkeypatch)
 
     async def send_both():
         await asyncio.gather(*(
-            lf.group_send(SimpleNamespace(update_id=uid, callback_query=FakeQuery()),
+            send_to_community(SimpleNamespace(update_id=uid, callback_query=FakeQuery()),
                           community, user(uid), db_user(dynamo, uid), SONG)
             for uid in (1, 2)
         ))
@@ -300,7 +283,7 @@ def test_simultaneous_equivalent_edition_broadcasts_have_one_winner(dynamo, comm
 
     async def send_both():
         await asyncio.gather(*(
-            lf.group_send(SimpleNamespace(callback_query=FakeQuery()), community,
+            send_to_community(SimpleNamespace(callback_query=FakeQuery()), community,
                           user(uid), db_user(dynamo, uid), song)
             for uid, song in [(1, "TSMS 579"), (2, "HGG 500")]
         ))
@@ -358,7 +341,7 @@ def test_concurrent_leave_prevents_stale_sender_broadcast(dynamo, community, mon
     rows = []
     monkeypatch.setattr(lf, "saveLog", lambda u, e, req, resp: rows.append((e, resp)))
     query = FakeQuery()
-    asyncio.run(lf.group_send(SimpleNamespace(callback_query=query), community, user(1), stale, SONG))
+    asyncio.run(send_to_community(SimpleNamespace(callback_query=query), community, user(1), stale, SONG))
     assert community.bot.sent == []
     assert rows[0][0] == "COMMUNITY_SEND" and rows[0][1]["status"] == "blocked"
     # The rejected sender did not claim the song; another current member can send it.
@@ -399,37 +382,123 @@ def test_one_event_query_returns_attempted_and_blocked_sends(dynamo, community, 
 @pytest.mark.parametrize("failed,expected", [
     (set(), "✅ Sent to 2 members"),
     ({3}, "✅ Sent to 1 member"),
-    ({2, 3}, "📢 Send to Community"),
+    ({2, 3}, "📢 Send to Community · 0 others"),
 ])
 def test_send_button_shows_progress_and_final_result(dynamo, community, failed, expected):
     other = InlineKeyboardButton("Chords", callback_data=f"CHORDS {SONG}")
     query = FakeQuery(InlineKeyboardMarkup([
-        [other], [InlineKeyboardButton(templates.group_send_button, callback_data=f"GROUP_SEND {SONG}")],
+        [other], [send_button(dynamo, 0)],
     ]))
     community.bot.fail_for = failed
     send = community.bot.send_message
 
     async def checked_send(chat_id, text, **kwargs):
-        assert query.message.reply_markup.inline_keyboard[1][0].text == templates.group_send_sending
+        assert query.message.reply_markup.inline_keyboard[1][0].text == templates.group_send_sending.format(n=2)
         await send(chat_id, text, **kwargs)
 
     community.bot.send_message = checked_send
-    asyncio.run(lf.group_send(SimpleNamespace(callback_query=query), community, user(1), db_user(dynamo, 1), SONG))
-    assert [m.inline_keyboard[1][0].text for m in query.edits] == [templates.group_send_sending, expected]
+    asyncio.run(send_to_community(SimpleNamespace(callback_query=query), community, user(1), db_user(dynamo, 1), SONG))
+    assert [m.inline_keyboard[1][0].text for m in query.edits] == [templates.group_send_sending.format(n=2), expected]
     assert all(m.inline_keyboard[0][0] == other for m in query.edits)
-    assert all(m.inline_keyboard[1][0].callback_data == f"GROUP_SEND {SONG}" for m in query.edits)
+    assert all(m.inline_keyboard[1][0].callback_data == send_button(dynamo).callback_data for m in query.edits)
     if len(failed) == 2:
         assert groups.try_mark_sent(active_group(dynamo, 1), SONG, 1) is not None
 
 
 def test_button_edit_failure_does_not_prevent_sends_or_invitations(dynamo, community, monkeypatch):
     query = FakeQuery(InlineKeyboardMarkup([
-        [InlineKeyboardButton(templates.group_send_button, callback_data=f"GROUP_SEND {SONG}")],
+        [send_button(dynamo, 0)],
     ]))
     query.edit_message_reply_markup = AsyncMock(side_effect=BadRequest("message cannot be edited"))
     invite = AsyncMock(return_value=0)
     monkeypatch.setattr(groups, "invite_recent_searchers", invite)
-    asyncio.run(lf.group_send(SimpleNamespace(callback_query=query), community, user(1), db_user(dynamo, 1), SONG))
+    asyncio.run(send_to_community(SimpleNamespace(callback_query=query), community, user(1), db_user(dynamo, 1), SONG))
     assert {uid for uid, _ in community.bot.sent} == {2, 3}
     assert query.answers[-1] == ("Sent to 2 members", False)
     invite.assert_awaited_once()
+
+
+@pytest.mark.parametrize("shown,actual", [(0, 1), (1, 0), (1, 2)])
+def test_send_callback_uses_current_audience_on_one_tap(dynamo, community, shown, actual):
+    button = send_button(dynamo, shown)
+    for uid in range(actual + 2, 4):
+        groups.leave_group(uid, active_group(dynamo, 1))
+    query = FakeQuery(InlineKeyboardMarkup([[button]]))
+    query.data = button.callback_data
+    update = SimpleNamespace(effective_user=user(1), callback_query=query,
+                             effective_chat=SimpleNamespace(type="private", id=1))
+    asyncio.run(lf.answer_callback(update, community))
+
+    assert {uid for uid, _ in community.bot.sent} == set(range(2, actual + 2))
+    if actual:
+        assert query.edits[0].inline_keyboard[0][0].text == templates.group_send_sending.format(n=actual)
+        assert query.answers[-1] == (f"Sent to {actual} member{'s' if actual != 1 else ''}", False)
+    else:
+        assert query.edits[0].inline_keyboard[0][0].text == lf.community_send_label(0)
+        assert query.answers[-1] == (templates.group_send_nobody, True)
+        assert active_group(dynamo, 1)
+
+
+def test_old_send_button_cannot_target_later_community(dynamo, community):
+    button = send_button(dynamo)
+    groups.leave_group(1, active_group(dynamo, 1))
+    register(dynamo, 4, 5)
+    for uid in (1, 4, 5):
+        search(dynamo, community, uid, "TSMS 29")
+    community.bot.sent.clear()
+    query = FakeQuery(InlineKeyboardMarkup([[button]]))
+    query.data = button.callback_data
+    chat = SimpleNamespace(type="private", id=1)
+    asyncio.run(lf.answer_callback(SimpleNamespace(effective_user=user(1), callback_query=query,
+                                                   effective_chat=chat), community))
+    assert query.answers[-1] == (templates.community_stale_button, True)
+    assert community.bot.sent == []
+
+
+def test_members_button_is_private_and_checks_membership(dynamo, community):
+    gid = active_group(dynamo, 1)
+    button = lf.community_markup(gid, SONG, 2)[1][0]
+    chat = SimpleNamespace(type="private", id=1, send_message=AsyncMock())
+    query = FakeQuery()
+    query.data = button.callback_data
+    update = SimpleNamespace(effective_user=user(1), callback_query=query, effective_chat=chat)
+    asyncio.run(lf.answer_callback(update, community))
+    chat.send_message.assert_awaited_once_with("3 members · You, User 2, User 3", protect_content=True)
+    chat.send_message.reset_mock()
+    chat.type = "group"
+    asyncio.run(lf.answer_callback(update, community))
+    assert query.answers[-1] == (templates.community_private_chat, True)
+    chat.type = "private"
+    groups.leave_group(1, gid)
+    asyncio.run(lf.answer_callback(update, community))
+    assert query.answers[-1] == (templates.community_stale_button, True)
+    chat.send_message.assert_not_awaited()
+
+
+def test_pre_rollout_group_preserves_sharing_without_exposing_roster(dynamo, community):
+    gid = active_group(dynamo, 1)
+    dynamo.Table("test_groups").update_item(Key={"id": gid}, UpdateExpression="REMOVE opt_in")
+    chat = SimpleNamespace(type="private", id=1, send_message=AsyncMock())
+    query = FakeQuery()
+    query.data = f"CM {groups.community_token(gid)}"
+    update = SimpleNamespace(effective_user=user(1), callback_query=query, effective_chat=chat)
+    asyncio.run(lf.answer_callback(update, community))
+    assert query.answers[-1] == (templates.community_stale_button, True)
+    chat.send_message.assert_not_awaited()
+
+    asyncio.run(lf.send_song(update, community, SONG, db_user(dynamo, 1), "SEARCH_HIT", SONG))
+    markup = chat.send_message.await_args.kwargs["reply_markup"]
+    callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+    assert any(data.startswith("CS ") for data in callbacks)
+    assert not any(data.startswith("CM ") for data in callbacks)
+    assert run_send(dynamo, community, 1) == ("Sent to 2 members", False)
+    row = dynamo.Table("test_recents").get_item(Key={"song": SONG})["Item"]
+    assert row["source"] == "formation"
+
+
+def test_roster_splits_long_unicode_lists_without_splitting_names():
+    names = [f"{i} {'🌿' * 60}" for i in range(100)]
+    messages = list(lf.community_roster_messages(names))
+    assert len(messages) > 1
+    assert all(len(text.encode("utf-16-le")) // 2 <= 3800 for text in messages)
+    assert ", ".join(messages) == ", ".join(["101 members · You", *names])

@@ -1,30 +1,14 @@
-"""Communities: people who look up the same song at the same time get a
-temporary group they can broadcast songs to.
-
-Design (see docs/COMMUNITY_LOGGING.md and tests/test_groups.py):
-  * Every search by a user who is not in a group is recorded in `recents`
-    (one row per song, RECENTS_TTL_SECONDS window). Members' own searches
-    have no effect on anyone else.
-  * GROUP_FORMATION_THRESHOLD different users on an untagged row form a new
-    group together.
-  * Broadcasting a song to a group tags that song's row with the group for
-    SENT_TAG_TTL_SECONDS. Anyone without a group who looks the song up while
-    the tag is live joins that group at once; people who searched it in the
-    current search window before the broadcast are joined too. Formation
-    publishes an invitation for the remainder of its search window; members'
-    browsing never creates invitations.
-  * A user is in at most one group; joins are skipped for users who already
-    have one. Groups live GROUP_TTL_SECONDS, refreshed by every broadcast.
-  * A song can be broadcast to a group once.
-"""
+"""Temporary, opt-in Communities for people looking up the same hymn."""
 
 import asyncio
-import html
 import logging
 import os
-import re
 import time
+from datetime import timedelta
 from decimal import Decimal
+from hashlib import sha256
+from math import ceil
+from re import sub
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -34,8 +18,8 @@ from boto3.dynamodb.types import TypeDeserializer
 from cache import TITLES
 from db import community_log_write, table
 from lookup import COMMUNITY_SONG_KEYS
-from telegram import constants
-from telegram.error import TelegramError
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import RetryAfter, TelegramError
 
 logger = logging.getLogger()
 
@@ -159,49 +143,201 @@ def _clear_membership(user_id, group_id):
         raise
 
 
-def _add_to_group(user_id, group_id):
-    """Claim both sides of membership together, or neither."""
-    return _transact([
-        _membership_update(user_id, group_id),
-        {"Update": {
-            "TableName": table("groups").name, "Key": {"id": group_id},
-            "UpdateExpression": "ADD #u :u",
-            "ConditionExpression": "attribute_exists(id) AND #ttl > :now",
-            "ExpressionAttributeNames": {"#u": "users", "#ttl": "ttl"},
-            "ExpressionAttributeValues": {":u": {user_id}, ":now": int(time.time())},
-        }},
-    ])
+def community_snapshot(group_id, user_id):
+    row = table("groups").get_item(Key={"id": group_id}, ConsistentRead=True).get("Item", {})
+    if row.get("ttl", 0) <= int(time.time()) or user_id not in row.get("users", set()):
+        return {}
+    return row
 
 
-async def community_join(context, saveLog, user_id, song_number, group_id,
-                         reason="formation", user=None):
-    """Joins one user to a group and tells them. Idempotent: existing members
-    and users in another group are left untouched and get no message."""
-    if not _add_to_group(user_id, group_id):
+async def community_member_names(member_ids):
+    users = table("users")
+    ids = sorted(member_ids)
+    names = {}
+    for offset in range(0, len(ids), 100):
+        pending = {users.name: {
+            "Keys": [{"id": uid} for uid in ids[offset:offset + 100]],
+            "ProjectionExpression": "id, #n",
+            "ExpressionAttributeNames": {"#n": "name"},
+        }}
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(0.05 * (2 ** (attempt - 1)))
+            result = users.meta.client.batch_get_item(RequestItems=pending)
+            names.update((row["id"], " ".join((row.get("name") or "").split()))
+                         for row in result.get("Responses", {}).get(users.name, ()))
+            pending = result.get("UnprocessedKeys")
+            if not pending:
+                break
+    return sorted((names.get(uid) or "Name unavailable" for uid in ids), key=str.casefold)
+
+
+def _song_title(song_number):
+    return sub(r"[^\W\d_]+(?:['’][^\W\d_]+)*", lambda match: match[0].capitalize(),
+               TITLES.get(song_number, song_number))
+
+
+def community_token(group_id):
+    return sha256(group_id.encode()).hexdigest()[:24]
+
+
+def _invitation_key(window_id, user_id):
+    return {"id": f"invite:{window_id}:{user_id}"}
+
+
+def _join_invitation(window_id, user):
+    key = _invitation_key(window_id, user.id)
+    for _ in range(3):
+        invitation = table("groups").get_item(Key=key, ConsistentRead=True).get("Item")
+        if not invitation:
+            return "unavailable", None
+        group_id = invitation["group"]
+        account = table("users").get_item(Key={"id": user.id}, ConsistentRead=True)
+        if "Item" not in account:
+            return "unavailable", None
+        active = get_active_group(user.id, account)
+        if active == group_id:
+            return "already_joined", invitation
+        if invitation.get("consumed"):
+            return "unavailable", None
+        now = int(time.time())
+        if invitation["ttl"] <= now:
+            return "expired", None
+        if active:
+            return "other_community", None
+
+        group = table("groups").get_item(Key={"id": group_id}, ConsistentRead=True).get("Item", {})
+        if group.get("ttl", 0) <= now:
+            return "expired", None
+        members = group.get("users", set())
+        condition = "attribute_exists(id) AND #ttl > :now"
+        names = {"#ttl": "ttl", "#u": "users"}
+        values = {":now": now, ":member": {user.id}}
+        update = "ADD #u :member"
+        # Only the first transition from one to two members extends the founding TTL.
+        names["#founding"] = "founding"
+        if group.get("founding"):
+            condition += " AND attribute_exists(#founding)"
+            if members:
+                condition += " AND size(#u) = :one"
+                values.update({":one": 1, ":expires": now + GROUP_TTL_SECONDS})
+                update = "SET #ttl = :expires REMOVE #founding ADD #u :member"
+            else:
+                condition += " AND attribute_not_exists(#u)"
+        else:
+            condition += " AND attribute_not_exists(#founding)"
+
+        if _transact([
+            _membership_update(user.id, group_id),
+            {"Update": {
+                "TableName": table("groups").name, "Key": {"id": group_id},
+                "UpdateExpression": update, "ConditionExpression": condition,
+                "ExpressionAttributeNames": names, "ExpressionAttributeValues": values,
+            }},
+            {"Update": {
+                "TableName": table("groups").name, "Key": key,
+                "UpdateExpression": "SET #used = :yes",
+                "ConditionExpression": "#ttl > :now AND attribute_not_exists(#used)",
+                "ExpressionAttributeNames": {"#ttl": "ttl", "#used": "consumed"},
+                "ExpressionAttributeValues": {":yes": True, ":now": now},
+            }},
+        ]):
+            return "joined", invitation
+    return "unavailable", None
+
+
+async def accept_invitation(query, save_log, user, window_id):
+    status, invitation = _join_invitation(window_id, user)
+    if status not in {"joined", "already_joined"}:
+        await query.answer(templates.community_join_alerts[status], show_alert=True)
+        return
+    group_id = invitation["group"]
+    song = invitation["song"]
+    source = invitation["source"]
+    details = {"community_id": group_id, "window_id": window_id, "source": source}
+    if status == "joined":
+        safe_log(save_log, user, "COMMUNITY_JOIN", song,
+                 {**details, "reason": "formation" if source == "formation" else "invitation"})
+    try:
+        if status == "already_joined":
+            await query.answer(templates.community_join_alerts[status], show_alert=True)
+        else:
+            await query.answer()
+    except TelegramError:
+        logger.warning("Could not answer Community join callback")
+    if status == "already_joined":
+        markup = getattr(getattr(query, "message", None), "reply_markup", None)
+        if not markup or not any(button.callback_data == f"CJ {window_id}"
+                                 for row in markup.inline_keyboard for button in row):
+            return
+    text = templates.community_joined.format(title=_song_title(song))
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+        templates.community_members_button, callback_data=f"CM {community_token(group_id)}"
+    )]])
+    try:
+        await query.edit_message_text(text, reply_markup=markup, connect_timeout=2, read_timeout=2,
+                                      write_timeout=2, pool_timeout=2)
+    except TelegramError as error:
+        logger.warning("Could not edit Community join confirmation")
+        safe_log(save_log, user, "ERROR", song, {
+            **details, "action": "COMMUNITY_JOIN_CONFIRMATION", "error": type(error).__name__,
+        })
+
+
+async def _invite(context, save_log, uid, row, song_number, *, check_membership=True):
+    now = int(time.time())
+    if not row.get("window_id") or row["ttl"] <= now:
         return False
-    await _notify_join(context, saveLog, user_id, song_number, group_id, reason, user)
-    return True
-
-
-async def _notify_join(context, saveLog, user_id, song_number, group_id,
-                       reason="formation", user=None):
-    safe_log(saveLog, user or log_user(user_id), "COMMUNITY_JOIN", song_number,
-             {"community_id": group_id, "reason": reason})
-    # Keep apostrophes inside words so DON'T becomes Don't, not Don'T.
-    title = re.sub(
-        r"[^\W\d_]+(?:['’][^\W\d_]+)*",
-        lambda match: match.group().capitalize(), TITLES[song_number],
-    )
-    title = html.escape(title)
+    if check_membership:
+        account = table("users").get_item(Key={"id": uid}, ConsistentRead=True)
+        if "Item" not in account or get_active_group(uid, account):
+            return False
+    invitation = {
+        **_invitation_key(row["window_id"], uid), "group": row["group"],
+        "source": row["source"], "song": song_number, "ttl": row["ttl"],
+    }
+    invitations = table("groups")
+    try:
+        invitations.put_item(
+            Item=invitation,
+            ConditionExpression="attribute_not_exists(id) OR retry_after <= :now",
+            ExpressionAttributeValues={":now": now},
+        )
+    except ClientError as error:
+        if _is_condition_failure(error):
+            return False
+        raise
+    details = {"community_id": row["group"], "window_id": row["window_id"], "source": row["source"]}
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+        templates.community_join_button, callback_data=f"CJ {row['window_id']}"
+    )]])
     try:
         await context.bot.send_message(
-            chat_id=user_id,
-            text=templates.community_join.format(title=title),
-            parse_mode=constants.ParseMode.HTML,
+            chat_id=int(uid), text=templates.community_invitation.format(title=_song_title(song_number)),
+            reply_markup=markup, protect_content=True,
+            connect_timeout=2, read_timeout=2, write_timeout=2, pool_timeout=2,
         )
     except TelegramError as error:
-        safe_log(saveLog, user or log_user(user_id), "ERROR", song_number,
-                 {"community_id": group_id, "action": "COMMUNITY_JOIN", "error": type(error).__name__})
+        logger.warning("Could not send Community invitation")
+        safe_log(save_log, log_user(uid), "ERROR", song_number, {
+            **details, "action": "COMMUNITY_INVITE", "error": type(error).__name__,
+        })
+        # Telegram explicitly rejected a rate-limited send. A later lookup may
+        # retry after the cooldown. Ambiguous timeouts keep the original claim.
+        if isinstance(error, RetryAfter):
+            delay = error.retry_after
+            if isinstance(delay, timedelta):
+                delay = delay.total_seconds()
+            retry_at = ceil(time.time() + delay)
+            if retry_at < row["ttl"]:
+                invitations.update_item(
+                    Key=_invitation_key(row["window_id"], uid),
+                    UpdateExpression="SET retry_after = :retry",
+                    ConditionExpression="attribute_exists(id)",
+                    ExpressionAttributeValues={":retry": retry_at},
+                )
+        return False
+    safe_log(save_log, log_user(uid), "COMMUNITY_INVITE", song_number, details)
     return True
 
 
@@ -231,29 +367,9 @@ def leave_group(user_id, group_id, save_log=None, user=None, reason="user_reques
                  {"community_id": group_id, "reason": reason})
 
 
-def close_if_single_member(user_id, group_id):
-    """Close only the singleton snapshot; a completed concurrent join wins."""
-    try:
-        table("groups").delete_item(
-            Key={"id": group_id},
-            ConditionExpression="#u = :only",
-            ExpressionAttributeNames={"#u": "users"},
-            ExpressionAttributeValues={":only": {user_id}},
-        )
-    except ClientError as error:
-        if _is_condition_failure(error):
-            return False
-        raise
-    _clear_membership(user_id, group_id)
-    return True
-
-
-# --------------------------------------------------------------------------- #
-# Broadcast
-# --------------------------------------------------------------------------- #
 def try_mark_sent(group_id, song_number, sender_id):
     """Reserve a song and return members; None means inactive or already sent.
-    A singleton snapshot is returned for closure without reserving the song.
+    A singleton snapshot is returned without reserving the song.
     The atomic claim checks membership and prevents duplicate broadcasts."""
     original_song = song_number
     song_number = community_song_key(song_number)
@@ -352,143 +468,138 @@ def _record_search(song_number, user_id, now):
 
 
 def tag_sent_song(group_id, song_number, now):
-    """After a broadcast: marks the song's row as an invitation into group_id
-    for SENT_TAG_TTL_SECONDS (first live tag wins) and returns the ids of
-    people who looked the song up in the current window, so they can be
-    joined. An expired row is replaced so stale searchers are never invited."""
-    song_number = community_song_key(song_number)
+    """Open a broadcast window without overriding a different Community’s live tag."""
+    song_key = community_song_key(song_number)
     recents = table("recents")
+    ttl = now + SENT_TAG_TTL_SECONDS
+    window_id = uuid4().hex
     for _ in range(2):
         try:
-            row = recents.update_item(
-                Key={"song": song_number},
-                UpdateExpression=(
-                    "SET #g = if_not_exists(#g, :g), #ttl = :ttl, #ts = if_not_exists(#ts, :now)"
-                ),
-                ConditionExpression=(
-                    "(attribute_not_exists(song) OR #ttl > :now) "
-                    "AND (attribute_not_exists(#g) OR #g = :g)"
-                ),
-                ExpressionAttributeNames={"#g": "group", "#ttl": "ttl", "#ts": "timestamp"},
+            return recents.update_item(
+                Key={"song": song_key},
+                UpdateExpression="SET #g = :g, #ttl = :ttl, #ts = if_not_exists(#ts, :now), window_id = :w, #source = :source",
+                ConditionExpression="(attribute_not_exists(song) OR #ttl > :now) AND attribute_not_exists(#g)",
+                ExpressionAttributeNames={"#g": "group", "#ttl": "ttl", "#ts": "timestamp", "#source": "source"},
                 ExpressionAttributeValues={
-                    ":g": group_id, ":now": Decimal(now),
-                    ":ttl": Decimal(now + SENT_TAG_TTL_SECONDS),
+                    ":g": group_id, ":ttl": ttl, ":now": now, ":w": window_id, ":source": "broadcast",
                 },
                 ReturnValues="ALL_NEW",
-                ReturnValuesOnConditionCheckFailure="ALL_OLD",
             )["Attributes"]
-            if row.get("group") != group_id:
-                return set()  # another group's invitation is already open for this song
-            return {int(u) for u in row.get("users", set())}
-        except ClientError as e:
-            if not _is_condition_failure(e):
+        except ClientError as error:
+            if not _is_condition_failure(error):
                 raise
-            # A live row can only fail the ownership check. Reuse the failed
-            # write's snapshot instead of reading or attempting more writes.
-            old = {k: TypeDeserializer().deserialize(v)
-                   for k, v in e.response.get("Item", {}).items()}
-            if old.get("ttl", 0) > now:
-                return set()
-        # Row exists but its window expired: replace it outright.
+
+        old = recents.get_item(Key={"song": song_key}, ConsistentRead=True).get("Item", {})
+        if old.get("ttl", 0) > now:
+            if old.get("group") != group_id:
+                if old.get("group"):
+                    return None
+                continue
+            if old.get("source") == "broadcast":
+                return old
+            # A broadcast can reopen its own formation or rollover song.
+            # Prior searchers already had an invitation in the earlier window.
+            try:
+                return recents.update_item(
+                    Key={"song": song_key},
+                    UpdateExpression="SET #ttl = :ttl, window_id = :w, #source = :source REMOVE #u",
+                    ConditionExpression="#g = :g AND #ttl = :previous_ttl AND "
+                                        "(attribute_not_exists(#source) OR #source <> :source)",
+                    ExpressionAttributeNames={"#g": "group", "#ttl": "ttl", "#source": "source", "#u": "users"},
+                    ExpressionAttributeValues={
+                        ":g": group_id, ":ttl": ttl, ":previous_ttl": old["ttl"], ":w": window_id,
+                        ":source": "broadcast",
+                    },
+                    ReturnValues="ALL_NEW",
+                )["Attributes"]
+            except ClientError as error:
+                if not _is_condition_failure(error):
+                    raise
+                continue
+        fresh = {"song": song_key, "timestamp": now, "ttl": ttl, "group": group_id,
+                 "window_id": window_id, "source": "broadcast"}
         try:
-            recents.put_item(
-                Item={"song": song_number, "timestamp": Decimal(now), "group": group_id,
-                      "ttl": Decimal(now + SENT_TAG_TTL_SECONDS)},
-                ConditionExpression="attribute_not_exists(song) OR #ttl <= :now",
-                ExpressionAttributeNames={"#ttl": "ttl"},
-                ExpressionAttributeValues={":now": Decimal(now)},
-            )
-            return set()
-        except ClientError as e:
-            if not _is_condition_failure(e):
+            recents.put_item(Item=fresh, ConditionExpression="attribute_not_exists(song) OR #ttl <= :now",
+                             ExpressionAttributeNames={"#ttl": "ttl"},
+                             ExpressionAttributeValues={":now": now})
+            return fresh
+        except ClientError as error:
+            if not _is_condition_failure(error):
                 raise
-    return set()
+    return None
 
 
-def _form_group(song_number, now, save_log=None, user=None, window=None):
-    """Publish the invitation and its minimum membership in one transaction.
-
-    Re-read on contention: candidates may have joined another Community or
-    the search window may have been replaced. No partial group is published.
-    """
-    song_key = community_song_key(song_number)
-    for _ in range(3):
-        row = table("recents").get_item(Key={"song": song_key}, ConsistentRead=True).get("Item", {})
-        if row.get("ttl", 0) <= int(time.time()):
-            return None, set()
-        if window is None:
-            window = row
-        if row.get("timestamp") != window.get("timestamp"):
-            return None, set()
-        if row.get("group"):
-            return row["group"], set()
-        eligible = []
-        for uid in sorted(row.get("users", set())):
-            candidate = table("users").get_item(Key={"id": uid}, ConsistentRead=True).get("Item")
-            if candidate and not candidate.get("group"):
-                eligible.append(int(uid))
-                if len(eligible) == GROUP_FORMATION_THRESHOLD:
-                    break
-        if len(eligible) < GROUP_FORMATION_THRESHOLD:
-            return None, set()
-        group_id = f"{song_number}-{now}-{uuid4().hex}"
-        claimed = set(eligible)
-        items = [
-            {"Put": {
-                "TableName": table("groups").name,
-                "Item": {"id": group_id, "song": song_number, "created": now,
-                         "ttl": now + GROUP_TTL_SECONDS, "users": claimed},
-                "ConditionExpression": "attribute_not_exists(id)",
-            }},
-            {"Update": {
-                "TableName": table("recents").name, "Key": {"song": song_key},
-                "UpdateExpression": "SET #g = :g, #ttl = :new_ttl",
-                "ConditionExpression": "attribute_not_exists(#g) AND #ts = :ts AND #ttl = :ttl AND #ttl > :now",
-                "ExpressionAttributeNames": {"#g": "group", "#ts": "timestamp", "#ttl": "ttl"},
-                "ExpressionAttributeValues": {":g": group_id, ":ts": row["timestamp"],
-                                              ":ttl": row["ttl"], ":now": now,
-                                              ":new_ttl": Decimal(now + SENT_TAG_TTL_SECONDS)},
-            }},
-            *(_membership_update(uid, group_id) for uid in eligible),
-        ]
-        if _transact(items):
-            if save_log:
-                safe_log(save_log, user, "COMMUNITY_CREATE", song_number, {"community_id": group_id})
-            return group_id, claimed
-    return None, set()
+def _tag_search_window(group_id, song_number, now, window, window_id, source):
+    return {"Update": {
+        "TableName": table("recents").name, "Key": {"song": community_song_key(song_number)},
+        "UpdateExpression": "SET #g = :g, #ttl = :deadline, window_id = :window, #source = :source",
+        "ConditionExpression": "attribute_not_exists(#g) AND #ts = :ts AND #ttl = :ttl AND #ttl > :now",
+        "ExpressionAttributeNames": {"#g": "group", "#ttl": "ttl", "#ts": "timestamp", "#source": "source"},
+        "ExpressionAttributeValues": {
+            ":g": group_id, ":ts": window["timestamp"], ":ttl": window["ttl"], ":now": now,
+            ":deadline": now + SENT_TAG_TTL_SECONDS, ":window": window_id, ":source": source,
+        },
+    }}
 
 
-def _refresh_group_ttl(group_id, now):
-    try:
-        table("groups").update_item(
-            Key={"id": group_id},
-            UpdateExpression="SET #ttl = :ttl",
-            ConditionExpression="attribute_exists(id) AND #ttl > :now",
-            ExpressionAttributeNames={"#ttl": "ttl"},
-            ExpressionAttributeValues={
-                ":ttl": Decimal(now + GROUP_TTL_SECONDS),
-                ":now": Decimal(now),
-            },
-        )
-    except ClientError as e:
-        if not _is_condition_failure(e):
-            raise
+def _form_group(song_number, now, save_log, user, window):
+    """Publish an empty Community and its founding invitation window together."""
+    group_id = uuid4().hex
+    if _transact([
+        {"Put": {
+            "TableName": table("groups").name,
+            "Item": {"id": group_id, "song": song_number, "created": now,
+                     "ttl": now + SENT_TAG_TTL_SECONDS, "founding": True, "opt_in": True},
+            "ConditionExpression": "attribute_not_exists(id)",
+        }},
+        _tag_search_window(group_id, song_number, now, window, group_id, "formation"),
+    ]):
+        if save_log:
+            safe_log(save_log, user, "COMMUNITY_CREATE", song_number, {"community_id": group_id})
+        return group_id
+    return None
+
+
+def _rollover(group_id, song_number, now, window, matching_members):
+    """Extend the group only if the same search window can be tagged."""
+    member_checks = {f":member{i}": uid for i, uid in enumerate(matching_members)}
+    window_id = uuid4().hex
+    if not _transact([
+        {"Update": {
+            "TableName": table("groups").name, "Key": {"id": group_id},
+            "UpdateExpression": "SET #ttl = :expiry",
+            "ConditionExpression": (
+                "attribute_exists(opt_in) AND #ttl > :now AND " +
+                " AND ".join(f"contains(#u, {placeholder})" for placeholder in member_checks)
+            ),
+            "ExpressionAttributeNames": {"#ttl": "ttl", "#u": "users"},
+            "ExpressionAttributeValues": {":expiry": now + GROUP_TTL_SECONDS, ":now": now, **member_checks},
+        }},
+        _tag_search_window(group_id, song_number, now, window, window_id, "rollover"),
+    ]):
+        return None
+    return window_id
+
+
+async def _invite_searchers(context, save_log, row, song_number, candidates):
+    invited = 0
+    for offset in range(0, len(candidates), 8):
+        invited += sum(await asyncio.gather(*(
+            _invite(context, save_log, uid, row, song_number)
+            for uid in candidates[offset:offset + 8]
+        )))
+    return invited
 
 
 async def invite_recent_searchers(context, saveLog, group_id, song_number, exclude=frozenset()):
-    """Called after a broadcast or rollover: opens the invitation and joins anyone who
-    looked the song up in the last window but is not in a group yet.
-    `exclude` is the membership at broadcast/rollover time (including anyone dropped
-    during delivery), who must not be (re)invited."""
     now = int(time.time())
-    candidates = tag_sent_song(group_id, song_number, now) - set(exclude)
-    if not candidates:
+    group = table("groups").get_item(Key={"id": group_id}, ConsistentRead=True).get("Item", {})
+    if not group.get("opt_in") or group["ttl"] <= now:
         return 0
-    results = await asyncio.gather(
-        *(community_join(context, saveLog, uid, song_number, group_id,
-                         reason="invitation") for uid in sorted(candidates))
-    )
-    return sum(results)
+    row = tag_sent_song(group_id, song_number, now)
+    if row:
+        return await _invite_searchers(context, saveLog, row, song_number, sorted(set(row.get("users", ())) - exclude))
+    return 0
 
 
 async def process_search_event(context, saveLog, user, song_number, active_group_id):
@@ -498,80 +609,70 @@ async def process_search_event(context, saveLog, user, song_number, active_group
         group_id = row.get("group")
         if not group_id:
             break
-        if active_group_id and active_group_id == group_id:
+        if active_group_id:
             return
-        if not active_group_id:
-            if await community_join(context, saveLog, user.id, song_number, group_id,
-                                    reason="invitation", user=user):
-                return
-            # Only a failed join needs this read. Replace dead invitations lazily;
-            # searches from a closed Community must not re-invite its old members.
-            group = table("groups").get_item(Key={"id": group_id}, ConsistentRead=True).get("Item")
-            if group and group.get("ttl", 0) > now:
-                return
-            try:
-                table("recents").put_item(
-                    Item={"song": community_song_key(song_number), "timestamp": Decimal(now),
-                          "ttl": Decimal(now + RECENTS_TTL_SECONDS), "users": {user.id}},
-                    ConditionExpression="#g = :g",
-                    ExpressionAttributeNames={"#g": "group"},
-                    ExpressionAttributeValues={":g": group_id},
-                )
-            except ClientError as error:
-                if not _is_condition_failure(error):
-                    raise
-        else:
+        group = table("groups").get_item(Key={"id": group_id}, ConsistentRead=True).get("Item", {})
+        if group.get("ttl", 0) > now:
+            await _invite(context, saveLog, user.id, row, song_number, check_membership=False)
             return
+        # Reset only this song's stale tag. Concurrent searches must keep a newer window.
+        try:
+            table("recents").put_item(
+                Item={"song": community_song_key(song_number), "timestamp": now,
+                      "ttl": now + RECENTS_TTL_SECONDS, "users": {user.id}},
+                ConditionExpression="#g = :g",
+                ExpressionAttributeNames={"#g": "group"},
+                ExpressionAttributeValues={":g": group_id},
+            )
+        except ClientError as error:
+            if not _is_condition_failure(error):
+                raise
     else:
         return
-    users = {int(u) for u in row.get("users", set())}
+
+    users = sorted(row.get("users", set()))
     if len(users) < GROUP_FORMATION_THRESHOLD:
         return
 
-    # Check candidates for live group memberships
     group_candidates = {}
     ungrouped = []
-    for uid in sorted(users):
-        u = table("users").get_item(Key={"id": uid}, ConsistentRead=True).get("Item", {})
-        gid = u.get("group")
-        if not gid:
-            ungrouped.append(uid)
+    for uid in users:
+        account = table("users").get_item(Key={"id": uid}, ConsistentRead=True)
+        if "Item" not in account:
             continue
-        g = table("groups").get_item(Key={"id": gid}, ConsistentRead=True).get("Item", {})
-        if g and g.get("ttl", 0) > now:
-            group_candidates.setdefault(gid, []).append(uid)
+        gid = get_active_group(uid, account)
+        if gid:
+            group_candidates.setdefault(gid, set()).add(uid)
         else:
             ungrouped.append(uid)
 
-    rollover_gid = None
+    rollover_threshold = max(2, GROUP_FORMATION_THRESHOLD)
     for gid, members in group_candidates.items():
-        if len(members) >= GROUP_FORMATION_THRESHOLD:
-            rollover_gid = gid
-            break
-
-    if rollover_gid:
-        _refresh_group_ttl(rollover_gid, now)
-        invited = await invite_recent_searchers(
-            context, saveLog, rollover_gid, song_number,
-            exclude=set().union(*group_candidates.values())
-        )
-        if saveLog:
-            safe_log(saveLog, user, "COMMUNITY_ROLLOVER", song_number, {"community_id": rollover_gid})
-        logger.info("community %s: rolled over to %s with %d invited", rollover_gid, song_number, invited)
-        return
+        if len(members) < rollover_threshold:
+            continue
+        window_id = _rollover(gid, song_number, now, row, sorted(members)[:rollover_threshold])
+        if window_id:
+            if saveLog:
+                safe_log(saveLog, user, "COMMUNITY_ROLLOVER", song_number, {"community_id": gid})
+            invitation = table("recents").get_item(Key={"song": community_song_key(song_number)},
+                                                   ConsistentRead=True).get("Item", {})
+            if invitation.get("window_id") == window_id:
+                await _invite_searchers(context, saveLog, invitation, song_number,
+                                        sorted(set(invitation.get("users", ())) - members))
+            return
 
     if len(ungrouped) < GROUP_FORMATION_THRESHOLD:
         return
-
-    group_id, claimed = _form_group(song_number, now, saveLog, user, window=row)
-    if not group_id:
-        return
-    # Everyone in the window joins; users already in another group are skipped
-    # inside community_join.
-    results = await asyncio.gather(
-        *(_notify_join(context, saveLog, uid, song_number, group_id,
-                       user=user if uid == user.id else None) for uid in sorted(claimed)),
-        *(community_join(context, saveLog, uid, song_number, group_id,
-                         user=user if uid == user.id else None) for uid in sorted(users - claimed)),
-    )
-    logger.info("community %s: %d joined for %s", group_id, sum(results), song_number)
+    formed = _form_group(song_number, now, saveLog, user, row)
+    if formed:
+        invitation = table("recents").get_item(Key={"song": community_song_key(song_number)},
+                                                ConsistentRead=True).get("Item", {})
+        if invitation.get("group") == formed:
+            await _invite_searchers(context, saveLog, invitation, song_number,
+                                    sorted(invitation.get("users", set())))
+    else:
+        # A concurrent opener may have published the invite after this search.
+        winning_row = table("recents").get_item(Key={"song": community_song_key(song_number)},
+                                                ConsistentRead=True).get("Item", {})
+        if winning_row.get("group"):
+            await _invite(context, saveLog, user.id, winning_row, song_number)

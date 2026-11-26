@@ -1,15 +1,4 @@
-"""Behavioural tests for the Community (groups) feature against a DynamoDB mock.
-
-They encode the intended design:
-  * 3 different users searching the same song within a fixed 120 s form a group
-  * a song broadcast to a group is an invitation: anyone without a group who
-    looks it up within the invitation window joins immediately, and people
-    who looked it up in the current search window before the broadcast join too
-  * members' own searches never affect anyone else
-  * a user is in at most one group at a time
-  * a song can be broadcast to a group once; the sender is not a recipient
-  * /leave removes the user from the group
-"""
+"""Community invitation, membership and broadcast tests against DynamoDB."""
 import asyncio
 import time
 from types import SimpleNamespace
@@ -23,14 +12,22 @@ SONG = "TSMS 28"
 
 class FakeBot:
     def __init__(self, fail_for=()):
+        self.invitations = []
+        self.accepted = 0
         self.sent = []          # (chat_id, text)
         self.fail_for = set(fail_for)
 
     async def send_message(self, chat_id, text, **kw):
+        assert isinstance(chat_id, int), "Telegram chat IDs must be JSON-serializable integers"
         if chat_id in self.fail_for:
             from telegram.error import Forbidden
             raise Forbidden("bot was blocked by the user")
         self.sent.append((chat_id, text))
+        markup = kw.get("reply_markup")
+        if markup:
+            button = markup.inline_keyboard[0][0]
+            if button.callback_data.startswith("CJ "):
+                self.invitations.append((chat_id, button.callback_data.split()[1]))
 
 
 def make_ctx(fail_for=()):
@@ -62,10 +59,41 @@ def active_group(dynamo, uid):
     return groups.get_active_group(uid, row) if "Item" in row else None
 
 
-def search(dynamo, ctx, uid, song=SONG):
-    """What send_song does: resolve the user's live group, then record the search."""
-    asyncio.run(groups.process_search_event(ctx, save_log, user(uid), song, active_group(dynamo, uid)))
+class JoinQuery:
+    def __init__(self):
+        self.answers = []
+        self.confirmations = []
+
+    async def answer(self, text=None, **kwargs):
+        self.answers.append(text)
+
+    async def edit_message_text(self, text, **kwargs):
+        self.confirmations.append((text, kwargs["reply_markup"]))
+
+
+def accept(uid, window, save=save_log, query=None):
+    query = query or JoinQuery()
+    asyncio.run(groups.accept_invitation(query, save, user(uid), window))
+    return query
+
+
+def accept_new_invitations(ctx, save=save_log):
+    bot = ctx.bot
+    for uid, window in bot.invitations[bot.accepted:]:
+        accept(uid, window, save)
+    bot.accepted = len(bot.invitations)
+
+
+def search(dynamo, ctx, uid, song=SONG, *, accept_invites=True, save=save_log):
+    asyncio.run(groups.process_search_event(ctx, save, user(uid), song, active_group(dynamo, uid)))
+    if accept_invites:
+        accept_new_invitations(ctx, save)
     return active_group(dynamo, uid)
+
+
+def group_records(dynamo):
+    return [record for record in dynamo.Table("test_groups").scan()["Items"]
+            if not record["id"].startswith("invite:")]
 
 
 def advance_clock(monkeypatch, seconds):
@@ -78,25 +106,23 @@ def _reset_logs():
     LOGS.clear()
 
 
-def test_three_searchers_form_a_group(dynamo):
+def test_three_searchers_are_invited_and_join_only_on_acceptance(dynamo):
     register(dynamo, 1, 2, 3)
     ctx = make_ctx()
-    assert search(dynamo, ctx, 1) is None
-    assert search(dynamo, ctx, 2) is None
-    g = search(dynamo, ctx, 3)
-    assert g and g.startswith(SONG)
-    assert groups.get_active_group(1, db_user(dynamo, 1)) == g
-    assert groups.get_active_group(2, db_user(dynamo, 2)) == g
-    members = {int(u) for u in dynamo.Table("test_groups").get_item(Key={"id": g})["Item"]["users"]}
-    assert members == {1, 2, 3}
-    assert sorted(c for c, _ in ctx.bot.sent) == [1, 2, 3]          # everyone got the join DM
-    joins = [l for l in LOGS if l[1] == "COMMUNITY_JOIN"]
-    assert len(joins) == 3
-    assert all(l[2] == SONG and l[3]["reason"] == "formation" for l in joins)
-    assert all(l[3] == {"community_id": g, "reason": "formation"} for l in joins)
-    created = [l for l in LOGS if l[1] == "COMMUNITY_CREATE"]
-    assert len(created) == 1 and created[0][0] == 3
-    assert created[0][3] == {"community_id": g}
+    for uid in (1, 2, 3):
+        assert search(dynamo, ctx, uid, accept_invites=False) is None
+    assert sorted(ctx.bot.invitations) == [(uid, ctx.bot.invitations[0][1]) for uid in (1, 2, 3)]
+    assert [row[1] for row in LOGS].count("COMMUNITY_INVITE") == 3
+    assert not any(row[1] == "COMMUNITY_JOIN" for row in LOGS)
+    window = ctx.bot.invitations[0][1]
+    first = accept(1, window)
+    second = accept(2, window)
+    assert first.confirmations == second.confirmations
+    assert active_group(dynamo, 1) == active_group(dynamo, 2) == window
+    assert active_group(dynamo, 3) is None
+    assert groups.community_snapshot(window, 1)["users"] == {1, 2}
+    assert [row[1] for row in LOGS].count("COMMUNITY_CREATE") == 1
+    assert [row[1] for row in LOGS].count("COMMUNITY_JOIN") == 2
 
 
 def test_same_user_searching_three_times_does_not_form(dynamo):
@@ -115,6 +141,7 @@ def test_logging_outage_does_not_abort_membership_changes(dynamo):
 
     for uid in (1, 2, 3):
         asyncio.run(groups.process_search_event(ctx, fail, user(uid), SONG, active_group(dynamo, uid)))
+    accept_new_invitations(ctx, fail)
     assert len({active_group(dynamo, uid) for uid in (1, 2, 3)}) == 1
     assert active_group(dynamo, 1)
     assert {uid for uid, _ in ctx.bot.sent} == {1, 2, 3}
@@ -167,10 +194,10 @@ def test_equivalent_edition_formation_contenders_reuse_one_group(dynamo):
     now = int(time.time())
     for uid, song in [(1, "TSMS 24"), (2, "HGG 523"), (3, "TSMS 24")]:
         groups._record_search(song, uid, now)
-    gid, claimed = groups._form_group("HGG 523", now)
-    other, other_claimed = groups._form_group("TSMS 24", now)
-    assert gid == other and claimed == {1, 2, 3} and not other_claimed
-    assert len(dynamo.Table("test_groups").scan()["Items"]) == 1
+    window = dynamo.Table("test_recents").get_item(Key={"song": groups.community_song_key("TSMS 24")})["Item"]
+    assert groups._form_group("HGG 523", now, None, None, window)
+    assert groups._form_group("TSMS 24", now, None, None, window) is None
+    assert len(group_records(dynamo)) == 1
 
 
 def test_equivalent_edition_claim_checks_legacy_markers(dynamo):
@@ -191,7 +218,9 @@ def broadcast(dynamo, ctx, sender, song):
     g = active_group(dynamo, sender)
     members = groups.try_mark_sent(g, song, sender)
     assert members is not None
-    return asyncio.run(groups.invite_recent_searchers(ctx, save_log, g, song, exclude=members))
+    invited = asyncio.run(groups.invite_recent_searchers(ctx, save_log, g, song, exclude=members))
+    accept_new_invitations(ctx)
+    return invited
 
 
 def test_member_searches_do_not_invite_anyone(dynamo):
@@ -211,8 +240,8 @@ def test_broadcast_song_invites_later_searchers(dynamo):
     g = active_group(dynamo, 1)
     assert broadcast(dynamo, ctx, 1, "HGG 12") == 0                    # nobody had searched it yet
     assert search(dynamo, ctx, 9, song="HGG 12") == g                  # latecomer joins at once
-    assert any(c == 9 and "joined a new Community" in t for c, t in ctx.bot.sent)
-    assert len(dynamo.Table("test_groups").scan()["Items"]) == 1
+    assert any(c == 9 and "Join this Community" in t for c, t in ctx.bot.sent)
+    assert len(group_records(dynamo)) == 1
 
 
 def test_broadcast_joins_people_who_searched_just_before(dynamo):
@@ -267,7 +296,7 @@ def test_user_is_never_in_two_groups(dynamo):
     g1, g2 = active_group(dynamo, 1), active_group(dynamo, 4)
     broadcast(dynamo, ctx, 1, "HGG 12")                                # g1 invites on HGG 12
     assert search(dynamo, ctx, 4, song="HGG 12") == g2                 # g2 member stays in g2
-    for item in dynamo.Table("test_groups").scan()["Items"]:
+    for item in group_records(dynamo):
         members = {int(u) for u in item["users"]}
         assert not (4 in members and item["id"] == g1)
 
@@ -281,15 +310,13 @@ def test_concurrent_formation_race_yields_one_group(dynamo, offset):
     now = int(time.time())
     for uid in (1, 2, 3):
         groups._record_search(SONG, uid, now)
-    first, claimed = groups._form_group(SONG, now)
-    second, other_claimed = groups._form_group(SONG, now + offset)  # same-second contenders must also yield safely
-    assert claimed == {1, 2, 3} and other_claimed == set()
-    assert first == second
-    assert [g["id"] for g in dynamo.Table("test_groups").scan()["Items"]] == [first]
-    # the winner's request then joins everyone in the window; the loser's joins itself
-    for uid in (1, 2, 3):
-        asyncio.run(groups.community_join(ctx, save_log, uid, SONG, second))
-    assert {active_group(dynamo, u) for u in (1, 2, 3)} == {first}
+    window = dynamo.Table("test_recents").get_item(Key={"song": SONG})["Item"]
+    first = groups._form_group(SONG, now, save_log, user(1), window)
+    assert first
+    assert groups._form_group(SONG, now + offset, save_log, user(2), window) is None
+    assert [g["id"] for g in group_records(dynamo)] == [first]
+    assert all(active_group(dynamo, uid) is None for uid in (1, 2, 3))
+    assert [row[1] for row in LOGS] == ["COMMUNITY_CREATE"]
 
 
 def test_redelivered_update_is_idempotent(dynamo):
@@ -300,7 +327,7 @@ def test_redelivered_update_is_idempotent(dynamo):
     sent_before = len(ctx.bot.sent)
     search(dynamo, ctx, 3)
     assert len(ctx.bot.sent) == sent_before
-    assert len(dynamo.Table("test_groups").scan()["Items"]) == 1
+    assert len(group_records(dynamo)) == 1
 
 
 def test_expired_window_is_replaced_not_resurrected(dynamo, monkeypatch):
@@ -356,13 +383,13 @@ def test_expired_group_is_cleared_lazily(dynamo, monkeypatch):
     assert "group" not in db_user(dynamo, 1)["Item"]
 
 
-def test_join_dm_failure_still_joins_and_logs(dynamo):
+def test_failed_invitation_does_not_join_and_logs_error(dynamo):
     register(dynamo, 1, 2, 3)
     ctx = make_ctx(fail_for={2})
-    for uid in (1, 2, 3): search(dynamo, ctx, uid)
-    assert groups.get_active_group(2, db_user(dynamo, 2)) is not None
-    assert any(l[0] == 2 and l[1] == "COMMUNITY_JOIN" and l[3]["reason"] == "formation" for l in LOGS)
-    assert any(l[0] == 2 and l[1] == "ERROR" and l[3]["action"] == "COMMUNITY_JOIN" for l in LOGS)
+    for uid in (1, 2, 3):
+        search(dynamo, ctx, uid)
+    assert active_group(dynamo, 2) is None
+    assert any(row[0] == 2 and row[1] == "ERROR" and row[3]["action"] == "COMMUNITY_INVITE" for row in LOGS)
 
 
 def test_deleted_user_row_is_not_resurrected(dynamo):
@@ -380,8 +407,11 @@ def test_invitation_join_records_song_and_reason(dynamo):
     broadcast(dynamo, ctx, 1, "TSMS 29")
     LOGS.clear()
     search(dynamo, ctx, 4, "TSMS 29")
-    assert LOGS == [(4, "COMMUNITY_JOIN", "TSMS 29",
-                     {"community_id": active_group(dynamo, 4), "reason": "invitation"})]
+    invitation, joined = LOGS
+    assert invitation[:3] == (4, "COMMUNITY_INVITE", "TSMS 29")
+    assert joined == (4, "COMMUNITY_JOIN", "TSMS 29", {**invitation[3], "reason": "invitation"})
+    assert joined[3]["community_id"] == active_group(dynamo, 4)
+    assert joined[3]["source"] == "broadcast"
 
 
 def test_leave_logs_once_with_reason(dynamo):
@@ -426,54 +456,42 @@ def test_stale_expiry_preserves_new_membership(dynamo):
     assert LOGS == []
 
 
-def test_formation_loser_does_not_log_creation(dynamo):
-    now = int(time.time())
-    register(dynamo, 1, 2, 3)
-    for uid in (1, 2, 3):
-        groups._record_search(SONG, uid, now)
-    winner, claimed = groups._form_group(SONG, now, save_log, user(1))
-    assert claimed == {1, 2, 3}
-    assert groups._form_group(SONG, now, save_log, user(2)) == (winner, set())
-    assert len(LOGS) == 1 and LOGS[0][1] == "COMMUNITY_CREATE"
-
-
 def test_lifecycle_rows_retain_eight_field_schema(dynamo, monkeypatch):
     import lambda_function as lf
     register(dynamo, 1, 2, 3)
     ctx = make_ctx()
     for uid in (1, 2, 3):
-        asyncio.run(groups.process_search_event(ctx, lf.saveLog, user(uid), SONG, None))
+        search(dynamo, ctx, uid, save=lf.saveLog)
     gid = active_group(dynamo, 1)
     groups.leave_group(1, gid, lf.saveLog, user(1))
     stale = db_user(dynamo, 2)
     advance_clock(monkeypatch, groups.GROUP_TTL_SECONDS + 1)
     groups.get_active_group(2, stale)
     rows = dynamo.Table("test_logs").scan()["Items"]
-    assert len(rows) == 5
+    assert len(rows) == 8
     assert {r["event"] for r in rows} == {
-        "COMMUNITY_CREATE", "COMMUNITY_JOIN", "COMMUNITY_LEAVE"}
+        "COMMUNITY_CREATE", "COMMUNITY_INVITE", "COMMUNITY_JOIN", "COMMUNITY_LEAVE"}
     fields = {"user_id", "name", "username", "timestamp", "timestamp_iso", "event", "request", "response"}
     assert all(set(r) == fields for r in rows)
 
 
-def test_join_logged_before_notification_starts(dynamo):
-    register(dynamo, 1)
-    now = int(time.time())
-    groups._record_search(SONG, 1, now)
-    gid = "notification-test"
-    dynamo.Table("test_groups").put_item(Item={"id": gid, "ttl": now + 3600})
+def test_confirmation_failure_preserves_join_and_logs_error(dynamo):
+    from telegram.error import NetworkError
+
+    class FailingQuery(JoinQuery):
+        async def edit_message_text(self, text, **kwargs):
+            assert LOGS[-1][1] == "COMMUNITY_JOIN"
+            raise NetworkError("timeout")
+
+    register(dynamo, 1, 2, 3)
     ctx = make_ctx()
-
-    async def interrupted_send(**kwargs):
-        assert LOGS == [(1, "COMMUNITY_JOIN", SONG,
-                         {"community_id": gid, "reason": "formation"})]
-        raise asyncio.CancelledError()
-
-    ctx.bot.send_message = interrupted_send
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(groups.community_join(ctx, save_log, 1, SONG, gid))
-    assert active_group(dynamo, 1) == gid
-    assert len(LOGS) == 1
+    for uid in (1, 2, 3):
+        search(dynamo, ctx, uid, accept_invites=False)
+    window = ctx.bot.invitations[0][1]
+    accept(1, window, query=FailingQuery())
+    assert active_group(dynamo, 1) == window
+    assert LOGS[-1][1] == "ERROR"
+    assert LOGS[-1][3]["action"] == "COMMUNITY_JOIN_CONFIRMATION"
 
 
 def test_community_log_failure_cooldown_and_context_reset(monkeypatch):
@@ -520,7 +538,7 @@ def test_competing_broadcast_preserves_invitation_without_retry_writes(dynamo, m
     spy = Mock(wraps=recents)
     original = groups.table
     monkeypatch.setattr(groups, "table", lambda name: spy if name == "recents" else original(name))
-    assert groups.tag_sent_song("community-b", SONG, 1000 + groups.SENT_TAG_TTL_SECONDS - 10) == set()
+    assert groups.tag_sent_song("community-b", SONG, 1000 + groups.SENT_TAG_TTL_SECONDS - 10) is None
     assert recents.get_item(Key={"song": SONG})["Item"] == before
     assert before["ttl"] == 1000 + groups.SENT_TAG_TTL_SECONDS
     assert spy.update_item.call_count == 1
@@ -576,85 +594,38 @@ def test_two_minute_broadcast_join_boundary(dynamo, monkeypatch, seconds, joins)
     assert search(dynamo, ctx, 9, song="HGG 12") == (gid if joins else None)
 
 
-def test_closed_invitation_starts_fresh_without_readding_old_members(dynamo, monkeypatch):
+def test_founder_expires_without_second_acceptance(dynamo, monkeypatch):
     register(dynamo, 1, 2, 3)
-    now = int(time.time())
-    monkeypatch.setattr(groups.time, "time", lambda: now)
     ctx = make_ctx()
     for uid in (1, 2, 3):
-        search(dynamo, ctx, uid)
-    old = active_group(dynamo, 1)
-    groups.leave_group(2, old)
-    groups.leave_group(3, old)
-    assert groups.close_if_single_member(1, old)
-    ctx.bot.sent.clear()
-    assert search(dynamo, ctx, 1) is None
-    assert ctx.bot.sent == []  # old searchers must not be re-added
-    assert search(dynamo, ctx, 2) is None
-    new = search(dynamo, ctx, 3)
-    assert new and new != old  # distinct lifecycles even for same song/second
-    assert {active_group(dynamo, uid) for uid in (1, 2, 3)} == {new}
+        search(dynamo, ctx, uid, accept_invites=False)
+    window = ctx.bot.invitations[0][1]
+    accept(1, window)
+    assert active_group(dynamo, 1) == window
+    advance_clock(monkeypatch, groups.SENT_TAG_TTL_SECONDS)
+    assert active_group(dynamo, 1) is None
+    assert accept(2, window).answers == ["This invitation has expired."]
 
 
-def test_pending_join_rolls_back_if_singleton_closes_first(dynamo, monkeypatch):
+def test_invite_is_recipient_bound_and_cannot_be_reused_after_leave(dynamo):
     register(dynamo, 1, 2, 3, 4)
     ctx = make_ctx()
     for uid in (1, 2, 3):
-        search(dynamo, ctx, uid)
-    gid = active_group(dynamo, 1)
-    groups.leave_group(2, gid)
-    groups.leave_group(3, gid)
-    real_add = groups._add_to_group
-
-    def close_before_add(uid, group_id):
-        assert groups.close_if_single_member(1, gid)
-        return real_add(uid, group_id)
-
-    monkeypatch.setattr(groups, "_add_to_group", close_before_add)
-    assert not asyncio.run(groups.community_join(ctx, save_log, 4, SONG, gid))
-    assert active_group(dynamo, 4) is None
-    assert active_group(dynamo, 1) is None
-
-
-def test_closing_old_group_preserves_newer_membership_pointer(dynamo):
-    register(dynamo, 1)
-    dynamo.Table("test_groups").put_item(Item={"id": "old", "users": {1}})
-    dynamo.Table("test_groups").put_item(Item={"id": "new", "users": {1}, "ttl": int(time.time()) + 60})
-    dynamo.Table("test_users").update_item(
-        Key={"id": 1}, UpdateExpression="SET #g = :g",
-        ExpressionAttributeNames={"#g": "group"}, ExpressionAttributeValues={":g": "new"})
-    assert groups.close_if_single_member(1, "old")
-    assert active_group(dynamo, 1) == "new"
-
-
-def test_stale_invitation_recovery_preserves_a_new_live_invitation(dynamo, monkeypatch):
-    from unittest.mock import Mock
-    register(dynamo, 1, 2)
-    now = int(time.time())
-    recents = dynamo.Table("test_recents")
-    recents.put_item(Item={"song": SONG, "group": "deleted", "users": {2}, "ttl": now + 60})
-    dynamo.Table("test_groups").put_item(Item={"id": "new", "users": {1}, "ttl": now + 3600})
-    assert groups._add_to_group(1, "new")
-    spy = Mock(wraps=recents)
-
-    def replacement(**kwargs):
-        # Another broadcast wins ownership before this request clears the old tag.
-        recents.put_item(Item={"song": SONG, "group": "new", "users": {1}, "ttl": now + 60})
-        return recents.put_item(**kwargs)
-
-    spy.put_item.side_effect = replacement
-    original = groups.table
-    monkeypatch.setattr(groups, "table", lambda name: spy if name == "recents" else original(name))
-    ctx = make_ctx()
-    search(dynamo, ctx, 2)
-    assert active_group(dynamo, 2) == "new"
-    assert recents.get_item(Key={"song": SONG})["Item"]["group"] == "new"
+        search(dynamo, ctx, uid, accept_invites=False)
+    window = ctx.bot.invitations[0][1]
+    assert accept(4, window).answers == ["This invitation is no longer available."]
+    accept(1, window)
+    assert accept(1, window).answers == ["You’re already in this Community."]
+    groups.leave_group(1, window)
+    assert accept(1, window).answers == ["This invitation is no longer available."]
+    accept(2, window)
+    assert active_group(dynamo, 2) == window
 
 
 @pytest.mark.parametrize("title,expected", [
-    ("DON'T BE AFRAID", "Don&#x27;t Be Afraid"),
+    ("DON'T BE AFRAID", "Don't Be Afraid"),
     ("DON’T BE AFRAID", "Don’t Be Afraid"),
-    ("GOD'S LOVE & MERCY", "God&#x27;s Love &amp; Mercy"),
+    ("GOD'S LOVE & MERCY", "God's Love & Mercy"),
     ("THE EVER-LASTING WORD", "The Ever-Lasting Word"),
 ])
 def test_join_message_title_preserves_apostrophe_casing(dynamo, monkeypatch, title, expected):
@@ -664,7 +635,7 @@ def test_join_message_title_preserves_apostrophe_casing(dynamo, monkeypatch, tit
     for uid in (1, 2, 3):
         search(dynamo, ctx, uid)
     assert len(ctx.bot.sent) == 3
-    assert all(f"<b>{expected}</b>" in text for _, text in ctx.bot.sent)
+    assert all(expected in text for _, text in ctx.bot.sent)
 
 
 def test_recent_searchers_in_other_communities_do_not_meet_threshold(dynamo):
@@ -678,40 +649,11 @@ def test_recent_searchers_in_other_communities_do_not_meet_threshold(dynamo):
     LOGS.clear()
     assert search(dynamo, ctx, 4, SONG) is None
     assert ctx.bot.sent == [] and LOGS == []
-    assert len(dynamo.Table('test_groups').scan()['Items']) == 1
+    assert len(group_records(dynamo)) == 1
     assert search(dynamo, ctx, 5, SONG) is None
     gid = search(dynamo, ctx, 6, SONG)
     assert {active_group(dynamo, u) for u in (4, 5, 6)} == {gid}
     assert {uid for uid, _ in ctx.bot.sent} == {4, 5, 6}
-
-
-def test_join_then_concurrent_leave_never_leaves_ghost_recipient(dynamo, monkeypatch):
-    register(dynamo, 1, 2, 3, 4)
-    ctx = make_ctx()
-    for uid in (1, 2, 3):
-        search(dynamo, ctx, uid)
-    gid = active_group(dynamo, 1)
-    real_transact = groups._transact
-
-    def leave_after_commit(items):
-        result = real_transact(items)
-        monkeypatch.setattr(groups, '_transact', real_transact)
-        # This is the earliest moment another request can observe membership.
-        assert active_group(dynamo, 4) == gid
-        groups.leave_group(4, gid)
-        return result
-
-    monkeypatch.setattr(groups, '_transact', leave_after_commit)
-    assert asyncio.run(groups.community_join(ctx, save_log, 4, SONG, gid))
-    assert active_group(dynamo, 4) is None
-    assert groups.try_mark_sent(gid, 'TSMS 29', 1) == {1, 2, 3}
-
-
-def test_failed_join_has_no_user_pointer(dynamo):
-    register(dynamo, 1)
-    assert not groups._add_to_group(1, 'missing')
-    assert 'group' not in db_user(dynamo, 1)['Item']
-    assert 'Item' not in dynamo.Table('test_groups').get_item(Key={'id': 'missing'})
 
 
 def test_expiry_cleanup_loses_to_concurrent_ttl_refresh(dynamo, monkeypatch):
@@ -748,28 +690,6 @@ def test_membership_lookup_ignores_eventually_consistent_missing_snapshot(dynamo
     assert db_user(dynamo, 1)['Item']['group'] == 'g'
 
 
-def test_formation_claim_failure_rolls_back_group_tag_and_other_users(dynamo, monkeypatch):
-    register(dynamo, 1, 2, 3)
-    now = int(time.time())
-    for uid in (1, 2, 3):
-        groups._record_search(SONG, uid, now)
-    dynamo.Table('test_groups').put_item(Item={'id': 'other', 'users': {9}, 'ttl': now + 3600})
-    real_transact = groups._transact
-
-    def competing_join(items):
-        monkeypatch.setattr(groups, '_transact', real_transact)
-        assert groups._add_to_group(1, 'other')
-        return real_transact(items)
-
-    monkeypatch.setattr(groups, '_transact', competing_join)
-    assert groups._form_group(SONG, now, save_log, user(3)) == (None, set())
-    assert LOGS == []
-    assert 'group' not in db_user(dynamo, 2)['Item']
-    assert 'group' not in db_user(dynamo, 3)['Item']
-    assert 'group' not in dynamo.Table('test_recents').get_item(Key={'song': SONG})['Item']
-    assert [r['id'] for r in dynamo.Table('test_groups').scan()['Items']] == ['other']
-
-
 def test_transaction_service_failure_is_not_treated_as_contention(dynamo, monkeypatch):
     from botocore.exceptions import ClientError
     client = dynamo.meta.client
@@ -779,7 +699,7 @@ def test_transaction_service_failure_is_not_treated_as_contention(dynamo, monkey
                           'TransactWriteItems')
     monkeypatch.setattr(client, 'transact_write_items', unavailable)
     with pytest.raises(ClientError):
-        groups._add_to_group(1, 'g')
+        groups._transact([groups._membership_update(1, 'g')])
 
 
 def test_replaced_formation_window_does_not_join_old_searchers(dynamo, monkeypatch):
@@ -793,8 +713,9 @@ def test_replaced_formation_window_does_not_join_old_searchers(dynamo, monkeypat
             'song': SONG, 'users': {4, 5, 6}, 'timestamp': now + 1, 'ttl': now + 61})
         return real_transact(items)
     monkeypatch.setattr(groups, '_transact', replace_before_commit)
-    assert groups._form_group(SONG, now) == (None, set())
-    assert dynamo.Table('test_groups').scan()['Items'] == []
+    window = dynamo.Table('test_recents').get_item(Key={'song': SONG})['Item']
+    assert groups._form_group(SONG, now, None, None, window) is None
+    assert group_records(dynamo) == []
     assert all('group' not in db_user(dynamo, uid)['Item'] for uid in range(1, 7))
 
 
@@ -860,24 +781,6 @@ def test_group_ttl_default_is_twenty_minutes():
     assert groups.GROUP_TTL_SECONDS == 1200
 
 
-def test_formation_contention_retry_observes_winning_group_despite_extended_ttl(dynamo):
-    register(dynamo, 1, 2, 3, 4)
-    now = int(time.time())
-    for uid in (1, 2):
-        groups._record_search(SONG, uid, now)
-    r3 = groups._record_search(SONG, 3, now)
-    r4 = groups._record_search(SONG, 4, now)
-
-    # User 3 forms the group first, extending recents row TTL
-    gid3, claimed3 = groups._form_group(SONG, now, window=r3)
-    assert gid3 and claimed3 == {1, 2, 3}
-
-    # User 4 held a snapshot r4 from before User 3's formation extended TTL.
-    # User 4's retry must recognize the group formed in the same window.
-    gid4, claimed4 = groups._form_group(SONG, now, window=r4)
-    assert gid4 == gid3 and claimed4 == set()
-
-
 def test_rollover_invites_earlier_ungrouped_searcher(dynamo):
     register(dynamo, 1, 2, 3, 9)
     ctx = make_ctx()
@@ -925,3 +828,186 @@ def test_rollover_excludes_members_of_other_active_groups(dynamo):
     assert active_group(dynamo, 1) == gid_a
 
 
+
+
+def test_concurrent_first_acceptances_extend_ttl_once(dynamo, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(groups.time, "time", lambda: now)
+    register(dynamo, 1, 2, 3)
+    ctx = make_ctx()
+    for uid in (1, 2, 3):
+        search(dynamo, ctx, uid, accept_invites=False)
+    window = ctx.bot.invitations[0][1]
+    transact = groups._transact
+
+    def another_user_accepts_first(items):
+        monkeypatch.setattr(groups, "_transact", transact)
+        assert groups._join_invitation(window, user(2))[0] == "joined"
+        return transact(items)
+
+    monkeypatch.setattr(groups, "_transact", another_user_accepts_first)
+    assert groups._join_invitation(window, user(1))[0] == "joined"
+    group = group_records(dynamo)[0]
+    assert group["users"] == {1, 2}
+    assert group["ttl"] == now + groups.GROUP_TTL_SECONDS
+    assert "founding" not in group
+
+    monkeypatch.setattr(groups.time, "time", lambda: now + 30)
+    assert groups._join_invitation(window, user(3))[0] == "joined"
+    assert group_records(dynamo)[0]["ttl"] == group["ttl"]
+
+
+def test_broadcast_foundation_song_opens_fresh_window_without_reinviting(dynamo, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(groups.time, "time", lambda: now)
+    register(dynamo, 1, 2, 3, 4)
+    ctx = make_ctx()
+    for uid in (1, 2, 3):
+        search(dynamo, ctx, uid, accept_invites=False)
+    window = ctx.bot.invitations[0][1]
+    accept(1, window)
+    accept(2, window)
+    ctx.bot.accepted = len(ctx.bot.invitations)
+    monkeypatch.setattr(groups.time, "time", lambda: now + 90)
+    assert broadcast(dynamo, ctx, 1, SONG) == 0
+    assert len(ctx.bot.invitations) == 3
+
+    monkeypatch.setattr(groups.time, "time", lambda: now + 121)
+    assert accept(3, window).answers == ["This invitation has expired."]
+    assert search(dynamo, ctx, 4) == window
+    row = dynamo.Table("test_recents").get_item(Key={"song": SONG})["Item"]
+    assert row["source"] == "broadcast"
+    assert row["window_id"] != window
+    assert row["ttl"] == now + 90 + groups.SENT_TAG_TTL_SECONDS
+
+
+@pytest.mark.parametrize("competing_change", ["tag", "leave"])
+def test_rollover_loses_atomically_if_window_or_membership_changes(dynamo, monkeypatch, competing_change):
+    now = int(time.time())
+    monkeypatch.setattr(groups.time, "time", lambda: now)
+    register(dynamo, 1, 2, 3)
+    ctx = make_ctx()
+    for uid in (1, 2, 3):
+        search(dynamo, ctx, uid)
+    gid = active_group(dynamo, 1)
+    initial_ttl = group_records(dynamo)[0]["ttl"]
+
+    later = now + 600
+    monkeypatch.setattr(groups.time, "time", lambda: later)
+    song = "HGG 52"
+    for uid in (1, 2):
+        search(dynamo, ctx, uid, song)
+    transact = groups._transact
+
+    def compete(items):
+        monkeypatch.setattr(groups, "_transact", transact)
+        if competing_change == "tag":
+            groups.tag_sent_song("winning-group", song, later)
+        else:
+            groups.leave_group(1, gid)
+        return transact(items)
+
+    monkeypatch.setattr(groups, "_transact", compete)
+    search(dynamo, ctx, 3, song)
+    assert group_records(dynamo)[0]["ttl"] == initial_ttl
+    assert not any(row[1] == "COMMUNITY_ROLLOVER" for row in LOGS)
+    recents = dynamo.Table("test_recents").get_item(
+        Key={"song": groups.community_song_key(song)})["Item"]
+    assert recents.get("group") == ("winning-group" if competing_change == "tag" else None)
+
+
+def test_repeat_tap_repairs_failed_confirmation_without_another_join(dynamo):
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.error import NetworkError
+
+    class FailingQuery(JoinQuery):
+        async def edit_message_text(self, text, **kwargs):
+            raise NetworkError("timeout")
+
+    register(dynamo, 1, 2, 3)
+    ctx = make_ctx()
+    for uid in (1, 2, 3):
+        search(dynamo, ctx, uid, accept_invites=False)
+    window = ctx.bot.invitations[0][1]
+    accept(1, window, query=FailingQuery())
+    repeat = JoinQuery()
+    repeat.message = SimpleNamespace(reply_markup=InlineKeyboardMarkup([[
+        InlineKeyboardButton("Join Community", callback_data=f"CJ {window}"),
+    ]]))
+    accept(1, window, query=repeat)
+    assert repeat.answers == ["You’re already in this Community."]
+    assert repeat.confirmations[0][1].inline_keyboard[0][0].text == "View Community Members"
+    assert sum(row[1] == "COMMUNITY_JOIN" for row in LOGS) == 1
+
+
+def test_rate_limited_invite_can_retry_after_cooldown(dynamo, monkeypatch):
+    from telegram.error import RetryAfter
+
+    class RateLimitedBot(FakeBot):
+        tries = 0
+
+        async def send_message(self, chat_id, text, **kwargs):
+            if chat_id == 1:
+                self.tries += 1
+                if self.tries == 1:
+                    raise RetryAfter(5)
+            await super().send_message(chat_id, text, **kwargs)
+
+    now = int(time.time())
+    monkeypatch.setattr(groups.time, "time", lambda: now)
+    ctx = SimpleNamespace(bot=RateLimitedBot())
+    register(dynamo, 1, 2, 3)
+    for uid in (1, 2, 3):
+        search(dynamo, ctx, uid, accept_invites=False)
+    assert {uid for uid, _ in ctx.bot.invitations} == {2, 3}
+    monkeypatch.setattr(groups.time, "time", lambda: now + 4)
+    search(dynamo, ctx, 1, accept_invites=False)
+    assert ctx.bot.tries == 1
+    monkeypatch.setattr(groups.time, "time", lambda: now + 5)
+    search(dynamo, ctx, 1, accept_invites=False)
+    search(dynamo, ctx, 1, accept_invites=False)
+    assert ctx.bot.tries == 2
+    assert [uid for uid, _ in ctx.bot.invitations].count(1) == 1
+    assert [row[1] for row in LOGS if row[0] == 1] == ["ERROR", "COMMUNITY_INVITE"]
+
+
+def test_roster_batches_names_and_retries_only_unprocessed_keys(dynamo, monkeypatch):
+    client = dynamo.meta.client
+    original = client.batch_get_item
+    seen = []
+    register(dynamo, 1, 2, 3)
+
+    def partial(**kwargs):
+        request = kwargs["RequestItems"]["test_users"]
+        seen.append([key["id"] for key in request["Keys"]])
+        if len(seen) == 1:
+            result = original(RequestItems={"test_users": {**request, "Keys": request["Keys"][1:]}})
+            result["UnprocessedKeys"] = {"test_users": {**request, "Keys": request["Keys"][:1]}}
+            return result
+        return original(**kwargs)
+
+    monkeypatch.setattr(client, "batch_get_item", partial)
+    assert asyncio.run(groups.community_member_names({1, 2, 3, 4})) == [
+        "Name unavailable", "User 1", "User 2", "User 3",
+    ]
+    assert seen == [[1, 2, 3, 4], [1]]
+
+
+def test_invitation_timeout_does_not_send_a_potential_duplicate(dynamo):
+    from telegram.error import TimedOut
+
+    class TimingOutBot(FakeBot):
+        tries = 0
+
+        async def send_message(self, chat_id, text, **kwargs):
+            if chat_id == 1:
+                self.tries += 1
+                raise TimedOut()
+            await super().send_message(chat_id, text, **kwargs)
+
+    register(dynamo, 1, 2, 3)
+    ctx = SimpleNamespace(bot=TimingOutBot())
+    for uid in (1, 2, 3, 1):
+        search(dynamo, ctx, uid, accept_invites=False)
+    assert ctx.bot.tries == 1
+    assert [row[1] for row in LOGS if row[0] == 1] == ["ERROR"]
