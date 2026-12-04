@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import Application, ExtBot
 from telegram.request import HTTPXRequest
 
@@ -162,9 +162,15 @@ def test_powerpoint_generation_with_current_dependencies():
         assert "ppt/slides/slide1.xml" in archive.namelist()
 
 
-@pytest.mark.parametrize("send_fails", [False, True])
+@pytest.mark.parametrize("error,expected", [
+    (None, "explanation_sent"),
+    (BadRequest("chat unavailable"), "telegram_send_failed"),
+    (TimedOut(), "telegram_send_unknown"),
+    (NetworkError("connection lost"), "telegram_send_unknown"),
+    (TimeoutError(), "telegram_send_unknown"),
+])
 def test_explain_outcome_is_logged_once_without_an_extra_dynamo_record(
-        release, monkeypatch, caplog, send_fails):
+        release, monkeypatch, caplog, error, expected):
     update, ctx, logs = release
     update.callback_query.data = "EXPLAIN TSMS 28"
     update.callback_query.answer.side_effect = BadRequest("expired callback")
@@ -172,8 +178,8 @@ def test_explain_outcome_is_logged_once_without_an_extra_dynamo_record(
     explanation = ai.Explanation(text="Explanation", attempts=2, first_http_status=503, final_http_status=200)
     generate = AsyncMock(return_value=explanation)
     monkeypatch.setattr(ai, "explainSong", generate)
-    if send_fails:
-        update.effective_chat.send_message.side_effect = BadRequest("chat unavailable")
+    if error:
+        update.effective_chat.send_message.side_effect = error
 
     asyncio.run(lf.answer_callback(update, ctx))
 
@@ -182,10 +188,43 @@ def test_explain_outcome_is_logged_once_without_an_extra_dynamo_record(
     update.effective_chat.send_message.assert_awaited_once()
     outcomes = [row for row in caplog.records if row.message == "Explain Song outcome"]
     assert len(outcomes) == 1
-    assert outcomes[0].outcome == ("telegram_send_failed" if send_fails else "explanation_sent")
-    assert outcomes[0].levelname == ("ERROR" if send_fails else "WARNING")
+    assert outcomes[0].outcome == expected
+    assert outcomes[0].levelname == ("ERROR" if error else "WARNING")
     assert outcomes[0].first_http_status == 503
     assert outcomes[0].final_http_status == 200
+
+
+def test_explain_continues_when_the_bounded_tap_log_fails(release, monkeypatch, caplog):
+    from botocore.exceptions import ClientError
+
+    import db
+
+    update, ctx, _ = release
+    update.callback_query.data = "EXPLAIN TSMS 28"
+    generate = AsyncMock(return_value=ai.Explanation(text="Explanation"))
+    monkeypatch.setattr(ai, "explainSong", generate)
+    attempts = []
+
+    def unavailable(user, event, request, response):
+        update.callback_query.answer.assert_awaited_once()
+        config = db.table("logs").meta.client.meta.config
+        assert config.connect_timeout == config.read_timeout == 0.5
+        assert config.retries["total_max_attempts"] == 1
+        attempts.append((event, request, response))
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "PutItem")
+
+    monkeypatch.setattr(lf, "saveLog", unavailable)
+    asyncio.run(lf.answer_callback(update, ctx))
+
+    assert attempts == [("CALLBACK", "EXPLAIN", "TSMS 28")]
+    assert not db.bounded_log_write.get()
+    generate.assert_awaited_once()
+    update.effective_chat.send_message.assert_awaited_once()
+    outcomes = [row for row in caplog.records if row.message == "Explain Song outcome"]
+    assert len(outcomes) == 1
+    assert outcomes[0].outcome == "explanation_sent"
+    assert outcomes[0].tap_log_failure == "ClientError"
+    assert outcomes[0].levelname == "WARNING"
 
 
 def test_explain_refreshes_typing_and_stops_before_sending(release, monkeypatch):

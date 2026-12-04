@@ -16,7 +16,7 @@ import templates
 from botocore.exceptions import ClientError
 from boto3.dynamodb.types import TypeDeserializer
 from cache import TITLES
-from db import community_log_write, table
+from db import bounded_log_write, table
 from lookup import COMMUNITY_SONG_KEYS
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import RetryAfter, TelegramError
@@ -81,7 +81,7 @@ def safe_log(save_log, user, event, request, response):
     global _log_retry_at
     if time.monotonic() < _log_retry_at:
         return
-    token = community_log_write.set(True)
+    token = bounded_log_write.set(True)
     try:
         save_log(user, event, request, response)
     except Exception:
@@ -89,7 +89,7 @@ def safe_log(save_log, user, event, request, response):
         logger.exception("Community log write failed event=%s user=%s; pausing logs for 10s",
                          event, user.id)
     finally:
-        community_log_write.reset(token)
+        bounded_log_write.reset(token)
 
 
 # --------------------------------------------------------------------------- #

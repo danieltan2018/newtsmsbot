@@ -18,7 +18,7 @@ import boto3
 import groups
 import templates
 from cache import CA_LINKS, CHORDS, MP3, PIANO, SCORES, SGM_LINKS, SONGS, TITLES, VIDEOS
-from db import table
+from db import bounded_log_write, table
 from lookup import SONGS_LOOKUP, TITLES_LOOKUP
 from rapidfuzz import fuzz, process
 from telegram import (
@@ -33,7 +33,7 @@ from telegram import (
     Update,
     constants,
 )
-from telegram.error import Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -644,12 +644,20 @@ async def _explain_song(update, song_number):
     user = update.effective_user
     query = update.callback_query
     chat = update.effective_chat
-    saveLog(user, "CALLBACK", "EXPLAIN", song_number)
     try:
         async with asyncio.timeout(1):
             await query.answer(text=templates.explain_toast)
     except (TelegramError, TimeoutError):
         pass
+
+    tap_log_failure = None
+    log_token = bounded_log_write.set(True)
+    try:
+        saveLog(user, "CALLBACK", "EXPLAIN", song_number)
+    except Exception as error:
+        tap_log_failure = type(error).__name__
+    finally:
+        bounded_log_write.reset(log_token)
 
     deadline = _invocation_deadline.get()
     budget = ai.TIMEOUT_SECONDS if deadline is None else deadline - monotonic() - 5
@@ -666,18 +674,24 @@ async def _explain_song(update, song_number):
 
     outcome = "explanation_sent" if explanation.text else "fallback_sent"
     telegram_failure = None
-    try:
-        reply_budget = 4 if deadline is None else max(0, min(4, deadline - monotonic()))
-        async with asyncio.timeout(reply_budget):
-            await chat.send_message(explanation.message, parse_mode=constants.ParseMode.HTML)
-    except (TelegramError, TimeoutError) as error:
+    reply_budget = 4 if deadline is None else min(4, deadline - monotonic())
+    if reply_budget <= 0:
         outcome = "telegram_send_failed"
-        telegram_failure = type(error).__name__
+        telegram_failure = "deadline"
+    else:
+        try:
+            async with asyncio.timeout(reply_budget):
+                await chat.send_message(explanation.message, parse_mode=constants.ParseMode.HTML)
+        except (TelegramError, TimeoutError) as error:
+            # PTB's BadRequest inherits NetworkError, but Telegram rejected it explicitly.
+            uncertain = isinstance(error, (NetworkError, TimeoutError)) and not isinstance(error, BadRequest)
+            outcome = "telegram_send_unknown" if uncertain else "telegram_send_failed"
+            telegram_failure = type(error).__name__
 
     level = logging.INFO
     if explanation.failure_reason or telegram_failure:
         level = logging.ERROR
-    elif explanation.first_http_status == 503:
+    elif explanation.first_http_status == 503 or tap_log_failure:
         level = logging.WARNING
     logger.log(level, "Explain Song outcome", extra={
         "feature": "explain_song",
@@ -690,6 +704,7 @@ async def _explain_song(update, song_number):
         "total_elapsed_ms": round((monotonic() - start) * 1000),
         "failure_reason": explanation.failure_reason,
         "telegram_failure": telegram_failure,
+        "tap_log_failure": tap_log_failure,
         **explanation.tokens,
     })
 
@@ -719,8 +734,8 @@ async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         saveLog(user, "CALLBACK_MISSING", query.data, None)
         return
 
-    # Keep the legacy action-log ordering. VIDEO and EXPLAIN show their toast
-    # after logging the attempt, before starting the slow operation.
+    # VIDEO keeps its legacy action-log ordering. Explain Song acknowledges
+    # its callback before attempting its best-effort tap log.
     answered = False
 
     if action == "SONG":

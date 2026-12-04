@@ -49,7 +49,7 @@ def dynamo():
         # db.py caches a boto3 resource at import; rebind it inside the mock.
         import db
         db.dynamodb = ddb
-        db.community_dynamodb = boto3.resource("dynamodb", config=db.COMMUNITY_LOG_CONFIG)
+        db.bounded_log_dynamodb = boto3.resource("dynamodb", config=db.BOUNDED_LOG_CONFIG)
         yield ddb
 
 

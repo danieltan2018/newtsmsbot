@@ -495,26 +495,26 @@ def test_confirmation_failure_preserves_join_and_logs_error(dynamo):
 
 
 def test_community_log_failure_cooldown_and_context_reset(monkeypatch):
-    from db import community_log_write
+    from db import bounded_log_write
     calls = []
 
     def fail(*args):
-        assert community_log_write.get()
+        assert bounded_log_write.get()
         calls.append(args)
         raise RuntimeError("database unavailable")
 
     groups.safe_log(fail, user(1), "COMMUNITY_SEND", SONG, {})
-    assert not community_log_write.get()
+    assert not bounded_log_write.get()
     groups.safe_log(fail, user(2), "COMMUNITY_RECEIVE", SONG, {})
     assert len(calls) == 1  # don't stall every recipient during an outage
     monkeypatch.setattr(groups, "_log_retry_at", 0.0)
     groups.safe_log(save_log, user(1), "COMMUNITY_SEND", SONG, {})
-    assert len(LOGS) == 1 and not community_log_write.get()
+    assert len(LOGS) == 1 and not bounded_log_write.get()
 
 
-def test_only_community_logs_use_bounded_client(dynamo):
+def test_only_best_effort_logs_use_bounded_client(dynamo):
     import db
-    config = db.community_dynamodb.meta.client.meta.config
+    config = db.bounded_log_dynamodb.meta.client.meta.config
     assert config.connect_timeout == config.read_timeout == 0.5
     assert config.retries["total_max_attempts"] == 1
     assert db.table("logs").meta.client is db.dynamodb.meta.client
@@ -526,7 +526,7 @@ def test_only_community_logs_use_bounded_client(dynamo):
         assert db.table("users").meta.client is db.dynamodb.meta.client
 
     groups.safe_log(inspect, user(1), "COMMUNITY_SEND", SONG, {})
-    assert observed == [db.community_dynamodb.meta.client]
+    assert observed == [db.bounded_log_dynamodb.meta.client]
     assert db.table("logs").meta.client is db.dynamodb.meta.client
 
 
