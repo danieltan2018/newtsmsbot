@@ -140,3 +140,14 @@ def test_untrusted_sns_topic_is_rejected(harness, monkeypatch):
     assert lf.lambda_handler({"Records": [{"EventSource": "aws:sns", "Sns": {
         "TopicArn": "other-topic"}}]}, CTX) == {"statusCode": 401}
     handle.assert_not_called()
+
+
+def test_explain_deadline_uses_remaining_lambda_time_and_resets(monkeypatch):
+    async def fake_main(app, update):
+        assert lf._invocation_deadline.get() == 107.5
+
+    monkeypatch.setattr(lf, "monotonic", lambda: 100)
+    monkeypatch.setattr(lf, "tg_bot_main", fake_main)
+    context = SimpleNamespace(get_remaining_time_in_millis=lambda: 7500)
+    assert lf.lambda_handler({lf.ASYNC_KEY: UPDATE}, context) == {"statusCode": 200}
+    assert lf._invocation_deadline.get() is None

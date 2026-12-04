@@ -6,9 +6,11 @@ import json
 import logging
 import os
 import re
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
+from time import monotonic
 from urllib.parse import quote
 
 import ai
@@ -624,6 +626,74 @@ async def community_callback(update, context, user, db_user, action, arg):
         await query.answer(text=templates.callback_invalid, show_alert=True)
 
 
+_invocation_deadline = ContextVar("invocation_deadline", default=None)
+
+
+async def _explanation_typing(chat):
+    while True:
+        try:
+            async with asyncio.timeout(1):
+                await chat.send_action(constants.ChatAction.TYPING)
+        except (TelegramError, TimeoutError):
+            pass
+        await asyncio.sleep(4)
+
+
+async def _explain_song(update, song_number):
+    start = monotonic()
+    user = update.effective_user
+    query = update.callback_query
+    chat = update.effective_chat
+    saveLog(user, "CALLBACK", "EXPLAIN", song_number)
+    try:
+        async with asyncio.timeout(1):
+            await query.answer(text=templates.explain_toast)
+    except (TelegramError, TimeoutError):
+        pass
+
+    deadline = _invocation_deadline.get()
+    budget = ai.TIMEOUT_SECONDS if deadline is None else deadline - monotonic() - 5
+    typing = asyncio.create_task(_explanation_typing(chat))
+    explanation = ai.Explanation(failure_reason="unexpected_error")
+    try:
+        explanation = await ai.explainSong(SONGS[song_number], budget_seconds=budget)
+    except Exception as error:
+        # Avoid logging provider payloads or request headers in exception traces.
+        explanation.failure_reason = type(error).__name__
+    finally:
+        typing.cancel()
+        await asyncio.gather(typing, return_exceptions=True)
+
+    outcome = "explanation_sent" if explanation.text else "fallback_sent"
+    telegram_failure = None
+    try:
+        reply_budget = 4 if deadline is None else max(0, min(4, deadline - monotonic()))
+        async with asyncio.timeout(reply_budget):
+            await chat.send_message(explanation.message, parse_mode=constants.ParseMode.HTML)
+    except (TelegramError, TimeoutError) as error:
+        outcome = "telegram_send_failed"
+        telegram_failure = type(error).__name__
+
+    level = logging.INFO
+    if explanation.failure_reason or telegram_failure:
+        level = logging.ERROR
+    elif explanation.first_http_status == 503:
+        level = logging.WARNING
+    logger.log(level, "Explain Song outcome", extra={
+        "feature": "explain_song",
+        "outcome": outcome,
+        "model": ai.MODEL,
+        "attempts": explanation.attempts,
+        "first_http_status": explanation.first_http_status,
+        "final_http_status": explanation.final_http_status,
+        "elapsed_ms": explanation.elapsed_ms,
+        "total_elapsed_ms": round((monotonic() - start) * 1000),
+        "failure_reason": explanation.failure_reason,
+        "telegram_failure": telegram_failure,
+        **explanation.tokens,
+    })
+
+
 async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     query = update.callback_query
@@ -686,12 +756,8 @@ async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         saveLog(user, "CALLBACK", "PPT", arg)
         await chat.send_document(document=make_ppt(arg))
     elif action == "EXPLAIN":
-        await chat.send_action(constants.ChatAction.TYPING)
-        saveLog(user, "CALLBACK", "EXPLAIN", arg)
-        await query.answer(text=templates.explain_toast)
+        await _explain_song(update, arg)
         answered = True
-        response = ai.explainSong(SONGS[arg])
-        await chat.send_message(response, parse_mode=constants.ParseMode.HTML)
     if not answered:
         await query.answer()
 
@@ -771,12 +837,17 @@ def _lambda():
     return _lambda_client
 
 
-def _process(update):
+def _process(update, context=None):
+    remaining_ms = getattr(context, "get_remaining_time_in_millis", None)
+    deadline = monotonic() + remaining_ms() / 1000 if remaining_ms else None
+    token = _invocation_deadline.set(deadline)
     try:
         asyncio.run(tg_bot_main(app, update))
     except Exception:
         # A failed update may have completed side effects; do not request replay.
         logger.exception("Failed to process update %s", update.get("update_id"))
+    finally:
+        _invocation_deadline.reset(token)
 
 
 def _handoff(update, context):
@@ -799,7 +870,7 @@ def lambda_handler(event, context):
         return {"statusCode": 200}
     if ASYNC_KEY in event:
         # Second hop of the handoff: do the actual work.
-        _process(event[ASYNC_KEY])
+        _process(event[ASYNC_KEY], context)
         return {"statusCode": 200}
     try:
         update, token = _extract_update(event)
@@ -815,7 +886,7 @@ def lambda_handler(event, context):
     # without a body envelope process inline.
     if ASYNC_HANDOFF and "body" in event and context is not None and _handoff(update, context):
         return {"statusCode": 200}
-    _process(update)
+    _process(update, context)
     return {"statusCode": 200}
 
 

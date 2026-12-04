@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
+from telegram.error import BadRequest
 from telegram.ext import Application, ExtBot
 from telegram.request import HTTPXRequest
 
@@ -94,7 +95,7 @@ def test_existing_callback_log_payloads(release, monkeypatch, action):
     update, ctx, logs = release
     arg = next(iter(lf.CALLBACK_LOOKUP[action]))
     update.callback_query.data = f"{action} {arg}"
-    monkeypatch.setattr(ai, "explainSong", lambda lyrics: "Explanation")
+    monkeypatch.setattr(ai, "explainSong", AsyncMock(return_value=ai.Explanation(text="Explanation")))
     monkeypatch.setattr(lf, "make_ppt", lambda number: BytesIO(b"pptx"))
     asyncio.run(lf.answer_callback(update, ctx))
     assert [row for row in logs if row[0] == "CALLBACK"] == [("CALLBACK", action, arg)]
@@ -109,15 +110,14 @@ def test_song_callback_is_logged_only_after_all_links_succeed(release):
     assert not any(e == "CALLBACK" for e, _, _ in logs)
 
 
-@pytest.mark.parametrize("action", ["VIDEO", "EXPLAIN"])
-def test_slow_callback_attempt_is_logged_before_toast_failure(release, action):
+def test_video_attempt_is_logged_before_toast_failure(release):
     update, ctx, logs = release
-    arg = next(iter(lf.CALLBACK_LOOKUP[action]))
-    update.callback_query.data = f"{action} {arg}"
-    update.callback_query.answer.side_effect = RuntimeError("expired callback")
-    with pytest.raises(RuntimeError, match="expired callback"):
+    arg = next(iter(lf.CALLBACK_LOOKUP["VIDEO"]))
+    update.callback_query.data = f"VIDEO {arg}"
+    update.callback_query.answer.side_effect = BadRequest("expired callback")
+    with pytest.raises(BadRequest, match="expired callback"):
         asyncio.run(lf.answer_callback(update, ctx))
-    assert logs == [("CALLBACK", action, arg)]
+    assert logs == [("CALLBACK", "VIDEO", arg)]
 
 
 @pytest.mark.parametrize("allowed", [False, True])
@@ -162,15 +162,65 @@ def test_powerpoint_generation_with_current_dependencies():
         assert "ppt/slides/slide1.xml" in archive.namelist()
 
 
-def test_gemini_rest_and_html_output(monkeypatch):
-    def respond(request):
-        assert request.headers["x-goog-api-key"] == "test"
-        assert json.loads(request.content)["contents"][0]["parts"][1]["text"] == "Lyrics"
-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "Love <3 & hope"}]}}]})
-    monkeypatch.setattr(ai, "API_KEY", "test")
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        monkeypatch.setattr(ai, "_client", client)
-        assert ai.explainSong("Lyrics") == "Love &lt;3 &amp; hope" + ai.disclaimer
+@pytest.mark.parametrize("send_fails", [False, True])
+def test_explain_outcome_is_logged_once_without_an_extra_dynamo_record(
+        release, monkeypatch, caplog, send_fails):
+    update, ctx, logs = release
+    update.callback_query.data = "EXPLAIN TSMS 28"
+    update.callback_query.answer.side_effect = BadRequest("expired callback")
+    update.effective_chat.send_action.side_effect = BadRequest("typing unavailable")
+    explanation = ai.Explanation(text="Explanation", attempts=2, first_http_status=503, final_http_status=200)
+    generate = AsyncMock(return_value=explanation)
+    monkeypatch.setattr(ai, "explainSong", generate)
+    if send_fails:
+        update.effective_chat.send_message.side_effect = BadRequest("chat unavailable")
+
+    asyncio.run(lf.answer_callback(update, ctx))
+
+    assert logs == [("CALLBACK", "EXPLAIN", "TSMS 28")]
+    generate.assert_awaited_once()
+    update.effective_chat.send_message.assert_awaited_once()
+    outcomes = [row for row in caplog.records if row.message == "Explain Song outcome"]
+    assert len(outcomes) == 1
+    assert outcomes[0].outcome == ("telegram_send_failed" if send_fails else "explanation_sent")
+    assert outcomes[0].levelname == ("ERROR" if send_fails else "WARNING")
+    assert outcomes[0].first_http_status == 503
+    assert outcomes[0].final_http_status == 200
+
+
+def test_explain_refreshes_typing_and_stops_before_sending(release, monkeypatch):
+    update, ctx, logs = release
+    update.callback_query.data = "EXPLAIN TSMS 28"
+    second_typing = asyncio.Event()
+    typing_calls = []
+    real_sleep = asyncio.sleep
+
+    async def fast_refresh(seconds):
+        assert seconds == 4
+        await real_sleep(0)
+
+    async def typing(action):
+        typing_calls.append(action)
+        if len(typing_calls) == 2:
+            second_typing.set()
+
+    async def generate(*args, **kwargs):
+        await second_typing.wait()
+        return ai.Explanation(failure_reason="http_error", attempts=2,
+                              first_http_status=503, final_http_status=503)
+
+    async def send(text, **kwargs):
+        assert text == ai.UNAVAILABLE
+        count = len(typing_calls)
+        await real_sleep(0)
+        assert len(typing_calls) == count == 2
+
+    monkeypatch.setattr(lf.asyncio, "sleep", fast_refresh)
+    monkeypatch.setattr(ai, "explainSong", generate)
+    update.effective_chat.send_action.side_effect = typing
+    update.effective_chat.send_message.side_effect = send
+    asyncio.run(lf.answer_callback(update, ctx))
+    assert typing_calls == ["typing", "typing"]
 
 
 def test_ptb_processes_consecutive_warm_invocations(monkeypatch):
