@@ -276,7 +276,7 @@ def test_ptb_processes_consecutive_warm_invocations(monkeypatch):
         return httpx.Response(200, json={"ok": True, "result": result})
 
     request = HTTPXRequest(httpx_kwargs={"transport": httpx.MockTransport(respond)})
-    bot = ExtBot("1:test", request=request)
+    bot = lf.StartupRetryBot("1:test", request=request)
     application = Application.builder().bot(bot).build()
     application.add_handler(lf.CommandHandler("start", lf.start))
     logs = []

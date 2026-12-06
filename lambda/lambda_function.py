@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import os
+import random
 import re
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -33,12 +34,13 @@ from telegram import (
     Update,
     constants,
 )
-from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError
+from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    ExtBot,
     MessageHandler,
     filters,
 )
@@ -46,6 +48,8 @@ from unidecode import unidecode
 
 logger = logging.getLogger()
 logger.setLevel("INFO")
+# HTTPX's INFO request logs include Telegram URLs containing the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 # Public prefix for externally hosted choir videos.
@@ -61,7 +65,73 @@ COMMUNITY_ENABLED = os.getenv("COMMUNITY_ENABLED", "false").lower() == "true"
 ALPHA_ONLY = re.compile("[^A-Z ]")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
-app = Application.builder().token(BOT_TOKEN).build()
+_invocation_deadline = ContextVar("invocation_deadline", default=None)
+GET_ME_TIMEOUT_SECONDS = 5
+HANDLER_RESERVE_SECONDS = 15
+
+
+class TelegramStartupFailure(Exception):
+    def __init__(self, outcome, attempts, started, error):
+        super().__init__("Telegram getMe startup failed")
+        self.fields = {
+            "feature": "telegram_startup",
+            "outcome": outcome,
+            "attempts": attempts,
+            "elapsed_ms": round((monotonic() - started) * 1000),
+            "error_type": type(error).__name__,
+        }
+
+
+class StartupRetryBot(ExtBot):
+    async def initialize(self):
+        try:
+            await super().initialize()
+        except (Exception, asyncio.CancelledError) as error:
+            # PTB's Application.shutdown can skip the bot after partial initialization.
+            try:
+                await self.shutdown()
+            except Exception as cleanup_error:
+                logger.warning("Telegram startup cleanup failed: %s", type(cleanup_error).__name__)
+            if isinstance(error, InvalidToken):
+                # PTB includes the rejected token in its initialization exception.
+                raise InvalidToken("Telegram rejected the configured bot token") from None
+            raise
+
+    async def get_me(self, **kwargs):
+        get_me = super().get_me
+
+        async def attempt():
+            async with asyncio.timeout(GET_ME_TIMEOUT_SECONDS):
+                return await get_me(**kwargs)
+
+        started = monotonic()
+        try:
+            return await attempt()
+        except (TimedOut, TimeoutError) as first_error:
+            deadline = _invocation_deadline.get()
+            delay = random.uniform(0.25, 0.5)
+            needed = GET_ME_TIMEOUT_SECONDS + HANDLER_RESERVE_SECONDS
+            if deadline is not None and deadline - monotonic() < delay + needed:
+                raise TelegramStartupFailure("skipped_for_deadline", 1, started, first_error) from None
+            await asyncio.sleep(delay)
+            if deadline is not None and deadline - monotonic() < needed:
+                raise TelegramStartupFailure("skipped_for_deadline", 1, started, first_error) from None
+
+        try:
+            bot_user = await attempt()
+        except (TelegramError, TimeoutError) as error:
+            raise TelegramStartupFailure("exhausted", 2, started, error) from None
+
+        logger.warning("Telegram getMe startup recovered", extra={
+            "feature": "telegram_startup",
+            "outcome": "recovered",
+            "attempts": 2,
+            "elapsed_ms": round((monotonic() - started) * 1000),
+        })
+        return bot_user
+
+
+app = Application.builder().bot(StartupRetryBot(BOT_TOKEN)).build()
 
 
 # --------------------------------------------------------------------------- #
@@ -626,9 +696,6 @@ async def community_callback(update, context, user, db_user, action, arg):
         await query.answer(text=templates.callback_invalid, show_alert=True)
 
 
-_invocation_deadline = ContextVar("invocation_deadline", default=None)
-
-
 async def _explanation_typing(chat):
     while True:
         try:
@@ -858,6 +925,8 @@ def _process(update, context=None):
     token = _invocation_deadline.set(deadline)
     try:
         asyncio.run(tg_bot_main(app, update))
+    except TelegramStartupFailure as error:
+        logger.error("Telegram getMe startup failed before update dispatch", extra=error.fields)
     except Exception:
         # A failed update may have completed side effects; do not request replay.
         logger.exception("Failed to process update %s", update.get("update_id"))
