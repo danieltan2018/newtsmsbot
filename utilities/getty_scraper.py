@@ -18,7 +18,7 @@ TIMEOUT = (10, 30)
 
 
 def fetch_document(url, request_get, parse_html):
-    response = request_get(url, headers=HEADERS, timeout=TIMEOUT)
+    response = request_get(url, headers=HEADERS, timeout=TIMEOUT, allow_redirects=False)
     if not 200 <= response.status_code < 300:
         raise RuntimeError(f"HTTP {response.status_code} at {url}")
     return parse_html(response.content, "html.parser")
