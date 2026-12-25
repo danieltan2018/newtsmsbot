@@ -1,4 +1,9 @@
+import io
+import os
+from pathlib import Path
 import re
+import stat
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlsplit
 
@@ -72,13 +77,114 @@ with ThreadPoolExecutor(max_workers=10) as executor:
         future.result()
 
 
-book = open("./books/SGM.txt", "w+")
-media = open("./media/sgm_links.txt", "w+")
+def book_records(text):
+    """Read headers at the same paragraph boundaries as cacheloader."""
+    records = []
+    number = None
+    has_body = False
+    previous_blank = True
+    for line in text.splitlines():
+        if previous_blank and re.match(r"^\d+ ", line):
+            if number is not None:
+                records.append((number, has_body))
+            number = line.split()[0]
+            has_body = False
+        elif number is not None and line.strip():
+            has_body = True
+        previous_blank = not line.strip()
+    if number is not None:
+        records.append((number, has_body))
+    return records
+
+
+def link_records(text):
+    """Validate numbered link groups before the runtime loader reads them."""
+    ids = []
+    current = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            current = False
+        elif not current:
+            if not line.isnumeric():
+                raise RuntimeError("Malformed SGM link group header")
+            ids.append(line)
+            current = True
+        else:
+            parts = line.split("|")
+            if len(parts) != 2 or not all(part.strip() for part in parts):
+                raise RuntimeError("Malformed SGM link row")
+    if current:
+        raise RuntimeError("Missing final blank separator in SGM link groups")
+    return ids
+
+
+def publish_outputs(book_text, media_text, count):
+    expected = [str(i) for i in range(1, count + 1)]
+    if not expected:
+        raise RuntimeError("No SGM records were extracted")
+    records = book_records(book_text)
+    if [number for number, _ in records] != expected or not all(
+        has_body for _, has_body in records
+    ):
+        raise RuntimeError("Unexpected SGM record numbers or empty record body")
+    if link_records(media_text) != expected:
+        raise RuntimeError("SGM link IDs do not match the catalog")
+
+    outputs = [
+        (Path("./books/SGM.txt"), book_text, lambda text: len(book_records(text))),
+        (Path("./media/sgm_links.txt"), media_text,
+         lambda text: sum(line.strip().isnumeric() for line in text.splitlines())),
+    ]
+    modes = {}
+    for destination, _, count_previous in outputs:
+        if destination.is_symlink():
+            raise RuntimeError(f"Output must not be a symlink: {destination}")
+        if destination.exists():
+            old_count = count_previous(destination.read_text(encoding="utf-8-sig"))
+            if count < old_count:
+                raise RuntimeError(
+                    f"SGM refresh would shrink {destination} from {old_count} to {count} records"
+                )
+            modes[destination] = stat.S_IMODE(destination.stat().st_mode)
+
+    # Stage both complete files before replacing either. Each os.replace
+    # is atomic individually; two separate replacements are not a
+    # cross-file transaction (e.g. power loss between the renames).
+    staged = []
+    try:
+        for destination, contents, _ in outputs:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="\n",
+                dir=destination.parent, prefix=f".{destination.name}.",
+                suffix=".tmp", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                staged.append((temporary, destination))
+                if destination in modes:
+                    os.chmod(temporary, modes[destination])
+                handle.write(contents)
+                handle.flush()
+                os.fsync(handle.fileno())
+        for temporary, destination in staged:
+            os.replace(temporary, destination)
+    finally:
+        for temporary, _ in staged:
+            temporary.unlink(missing_ok=True)
+
+
+book = io.StringIO()
+media = io.StringIO()
 
 counter = 1
 
 for song, soup in song_links.items():
-    base_title = unidecode(soup.find("h1").text)
+    title_box = soup.find("h1")
+    if title_box is None or not title_box.text.strip():
+        raise RuntimeError(f"Missing or empty title for {song}")
+    base_title = unidecode(title_box.text)
+    if not base_title.strip():
+        raise RuntimeError(f"Empty normalized title for {song}")
     title = str(counter) + " " + base_title.upper()
     print(title)
     lyrics_box = soup.find("div", class_="elementor-widget-theme-post-content")
@@ -90,11 +196,15 @@ for song, soup in song_links.items():
         lyrics += "\n\n" + stanza.text
     links = str(counter)
     resources_box = soup.find("div", class_="song_resources")
+    if resources_box is None:
+        raise RuntimeError(f"Missing resources box for {song}")
     resources = resources_box.find_all("a", href=True)
     for link in resources:
         if link.text and link.attrs.get("href"):
             links += "\n" + link.text + "|" + link.attrs.get("href")
     buy_box = soup.find("div", class_="song_listen-buy")
+    if buy_box is None:
+        raise RuntimeError(f"Missing listen/buy box for {song}")
     buys = buy_box.find_all("a", href=True)
     for link in buys:
         if link.text and link.attrs.get("href"):
@@ -126,5 +236,6 @@ for song, soup in song_links.items():
     media.write("\n\n")
     counter += 1
 
+publish_outputs(book.getvalue(), media.getvalue(), counter - 1)
 book.close()
 media.close()
