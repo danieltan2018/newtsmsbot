@@ -12,40 +12,59 @@ headers = {
 
 
 song_links = {}
+REQUEST_TIMEOUT = (10, 30)
+
+
+def fetch_soup(url):
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(f"HTTP {response.status_code} at {url}")
+    return BeautifulSoup(response.content, "html.parser")
 
 
 def get_song_links(url):
     print(url)
-    req = requests.get(url, headers=headers)
-    soup = BeautifulSoup(req.content, "html.parser")
+    soup = fetch_soup(url)
     titles = soup.find_all("h3")
+    found = False
     for title in titles:
         link = title.find("a", href=True)
         if link:
             link = link.attrs.get("href")
             if link.startswith(base_url):
+                found = True
                 song_links[link.replace(base_url, "")] = {}
+    if not found:
+        raise RuntimeError(f"No song links found at {url}")
     next_page = soup.find("a", class_="page-numbers next")
     if next_page:
-        return next_page.attrs.get("href")
+        next_url = next_page.attrs.get("href")
+        if not next_url:
+            raise RuntimeError(f"Missing next-page link at {url}")
+        return next_url
     return None
 
 
 url = base_url
+visited_pages = set()
 while url:
+    if url in visited_pages:
+        raise RuntimeError(f"Repeated listing page: {url}")
+    visited_pages.add(url)
     url = get_song_links(url)
 
 
 def populate_song_content(song):
     print(song)
-    req = requests.get(base_url + song, headers=headers)
-    soup = BeautifulSoup(req.content, "html.parser")
+    soup = fetch_soup(base_url + song)
     song_links[song] = soup
 
 
 with ThreadPoolExecutor(max_workers=10) as executor:
-    for song in song_links.keys():
-        executor.submit(populate_song_content, song)
+    futures = [executor.submit(populate_song_content, song) for song in song_links]
+    # Worker exceptions must surface before either existing output is opened.
+    for future in futures:
+        future.result()
 
 
 book = open("./books/SGM.txt", "w+")
@@ -101,3 +120,6 @@ for song, soup in song_links.items():
     media.write(unidecode(links))
     media.write("\n\n")
     counter += 1
+
+book.close()
+media.close()
