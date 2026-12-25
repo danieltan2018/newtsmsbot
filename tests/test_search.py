@@ -10,9 +10,16 @@ import lambda_function as lf
 
 @pytest.fixture
 def search_harness(monkeypatch):
-    monkeypatch.setattr(lf, "SONGS", {"TSMS 1": "", "HGG 12": "", "G 7": "", "G 004": ""})
+    monkeypatch.setattr(lf, "SONGS", {
+        "TSMS 1": "", "TSMS 9": "", "TSMS 009": "", "HGG 12": "",
+        "G 7": "", "G 007": "", "G 004": "",
+    })
     monkeypatch.setattr(lf, "SONG_BOOKS", frozenset({"TSMS", "HGG", "G"}))
-    monkeypatch.setattr(lf, "TITLES", {"TSMS 1": "Sample One", "HGG 12": "Sample Two", "G 7": "Sample Three", "G 004": "Sample Four"})
+    monkeypatch.setattr(lf, "TITLES", {
+        "TSMS 1": "Sample One", "TSMS 9": "Sample Nine", "TSMS 009": "Padded Nine",
+        "HGG 12": "Sample Two", "G 7": "Sample Three", "G 007": "Padded Three",
+        "G 004": "Sample Four",
+    })
     monkeypatch.setattr(lf, "TITLES_LOOKUP", {"SAMPLE ONE": ["TSMS 1", "HGG 12"], "PSALM": ["G 7"]})
     monkeypatch.setattr(lf, "getDbUser", Mock(return_value={}))
     registration = AsyncMock(return_value=True)
@@ -50,6 +57,13 @@ def search_harness(monkeypatch):
     ("hgg\t0012", "HGG 12", False),
     ("G7", "G 7", False),
     ("G 004", "G 004", False),
+    ("g004", "G 004", False),
+    ("G\t004", "G 004", False),
+    ("G007", "G 007", False),
+    ("G 7", "G 7", False),
+    ("G0007", "G 7", False),
+    ("009", "TSMS 9", False),
+    ("TSMS009", "TSMS 009", True),
 ])
 def test_exact_song_number(search_harness, query, expected, hint):
     send, reply, fuzzy = search_harness(query)
@@ -59,7 +73,7 @@ def test_exact_song_number(search_harness, query, expected, hint):
     assert [call.args[2] for call in reply.await_args_list] == (["SEARCH_HINT"] if hint else [])
 
 
-@pytest.mark.parametrize("query", ["999999", "TSMS 999999", "HGG9999", "000", "G 0", "9" * 4301])
+@pytest.mark.parametrize("query", ["999999", "TSMS 999999", "HGG9999", "000", "G 0", "G4", "G 0004", "9" * 4301])
 def test_missing_explicit_id_is_not_fuzzy(search_harness, query):
     send, reply, fuzzy = search_harness(query)
     send.assert_not_awaited()

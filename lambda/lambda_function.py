@@ -376,13 +376,16 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         number_match["book"] is None or number_match["book"] in SONG_BOOKS
     ):
         book = number_match["book"] or "TSMS"
-        number = number_match["number"].lstrip("0") or "0"
-        canonical = f"{book} {number}"
-        # Prefer the literal key if a catalog has retained a zero-padded ID.
-        if message in SONGS:
-            song_number = message
-        elif canonical in SONGS:
-            song_number = canonical
+        raw_number = number_match["number"]
+        literal = f"{book} {raw_number}"
+        canonical = f"{book} {raw_number.lstrip('0') or '0'}"
+        # Explicit book lookups preserve the entered digits even if spacing
+        # varies. Bare numbers keep the legacy default-book canonical priority.
+        if number_match["book"] is None:
+            candidates = (canonical, literal)
+        else:
+            candidates = (message, literal, canonical)
+        song_number = next((key for key in candidates if key in SONGS), None)
         hint = number_match["book"] == "TSMS"
         # A missing explicit ID is not a title or lyric query.
     elif message in SONGS:
