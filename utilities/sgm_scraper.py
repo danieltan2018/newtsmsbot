@@ -1,5 +1,11 @@
+import io
+import os
+from pathlib import Path
 import re
+import stat
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -12,65 +18,199 @@ headers = {
 
 
 song_links = {}
+REQUEST_TIMEOUT = (10, 30)
+
+
+def fetch_soup(url):
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT, allow_redirects=False)
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(f"HTTP {response.status_code} at {url}")
+    return BeautifulSoup(response.content, "html.parser")
 
 
 def get_song_links(url):
     print(url)
-    req = requests.get(url, headers=headers)
-    soup = BeautifulSoup(req.content, "html.parser")
+    soup = fetch_soup(url)
     titles = soup.find_all("h3")
+    found = False
     for title in titles:
         link = title.find("a", href=True)
         if link:
             link = link.attrs.get("href")
             if link.startswith(base_url):
+                found = True
                 song_links[link.replace(base_url, "")] = {}
+    if not found:
+        raise RuntimeError(f"No song links found at {url}")
     next_page = soup.find("a", class_="page-numbers next")
     if next_page:
-        return next_page.attrs.get("href")
+        next_url = next_page.attrs.get("href")
+        if not next_url:
+            raise RuntimeError(f"Missing next-page link at {url}")
+        next_url = urljoin(url, next_url)
+        target = urlsplit(next_url)
+        if target.scheme != "https" or target.netloc != urlsplit(base_url).netloc:
+            raise RuntimeError(f"Unexpected listing link outside catalog site: {next_url}")
+        return next_url
     return None
 
 
 url = base_url
+visited_pages = set()
 while url:
+    if url in visited_pages:
+        raise RuntimeError(f"Repeated listing page: {url}")
+    visited_pages.add(url)
     url = get_song_links(url)
 
 
 def populate_song_content(song):
     print(song)
-    req = requests.get(base_url + song, headers=headers)
-    soup = BeautifulSoup(req.content, "html.parser")
+    soup = fetch_soup(base_url + song)
     song_links[song] = soup
 
 
 with ThreadPoolExecutor(max_workers=10) as executor:
-    for song in song_links.keys():
-        executor.submit(populate_song_content, song)
+    futures = [executor.submit(populate_song_content, song) for song in song_links]
+    # Worker exceptions must surface before either existing output is opened.
+    for future in futures:
+        future.result()
 
 
-book = open("./books/SGM.txt", "w+")
-media = open("./media/sgm_links.txt", "w+")
+def book_records(text):
+    """Read headers at the same paragraph boundaries as cacheloader."""
+    records = []
+    number = None
+    has_body = False
+    previous_blank = True
+    for line in text.splitlines():
+        if previous_blank and re.match(r"^\d+ ", line):
+            if number is not None:
+                records.append((number, has_body))
+            number = line.split()[0]
+            has_body = False
+        elif number is not None and line.strip():
+            has_body = True
+        previous_blank = not line.strip()
+    if number is not None:
+        records.append((number, has_body))
+    return records
+
+
+def link_records(text):
+    """Validate numbered link groups before the runtime loader reads them."""
+    ids = []
+    current = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            current = False
+        elif not current:
+            if not line.isnumeric():
+                raise RuntimeError("Malformed SGM link group header")
+            ids.append(line)
+            current = True
+        else:
+            parts = line.split("|")
+            if len(parts) != 2 or not all(part.strip() for part in parts):
+                raise RuntimeError("Malformed SGM link row")
+    if current:
+        raise RuntimeError("Missing final blank separator in SGM link groups")
+    return ids
+
+
+def publish_outputs(book_text, media_text, count):
+    expected = [str(i) for i in range(1, count + 1)]
+    if not expected:
+        raise RuntimeError("No SGM records were extracted")
+    records = book_records(book_text)
+    if [number for number, _ in records] != expected or not all(
+        has_body for _, has_body in records
+    ):
+        raise RuntimeError("Unexpected SGM record numbers or empty record body")
+    if link_records(media_text) != expected:
+        raise RuntimeError("SGM link IDs do not match the catalog")
+
+    outputs = [
+        (Path("./books/SGM.txt"), book_text, lambda text: len(book_records(text))),
+        (Path("./media/sgm_links.txt"), media_text,
+         lambda text: sum(line.strip().isnumeric() for line in text.splitlines())),
+    ]
+    modes = {}
+    for destination, _, count_previous in outputs:
+        if destination.is_symlink():
+            raise RuntimeError(f"Output must not be a symlink: {destination}")
+        if destination.exists():
+            old_count = count_previous(destination.read_text(encoding="utf-8-sig"))
+            if count < old_count:
+                raise RuntimeError(
+                    f"SGM refresh would shrink {destination} from {old_count} to {count} records"
+                )
+            modes[destination] = stat.S_IMODE(destination.stat().st_mode)
+
+    # Stage both complete files before replacing either. Each os.replace
+    # is atomic individually; two separate replacements are not a
+    # cross-file transaction (e.g. power loss between the renames).
+    staged = []
+    try:
+        for destination, contents, _ in outputs:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="\n",
+                dir=destination.parent, prefix=f".{destination.name}.",
+                suffix=".tmp", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                staged.append((temporary, destination))
+                if destination in modes:
+                    os.chmod(temporary, modes[destination])
+                handle.write(contents)
+                handle.flush()
+                os.fsync(handle.fileno())
+        for temporary, destination in staged:
+            os.replace(temporary, destination)
+    finally:
+        for temporary, _ in staged:
+            temporary.unlink(missing_ok=True)
+
+
+book = io.StringIO()
+media = io.StringIO()
 
 counter = 1
 
 for song, soup in song_links.items():
-    base_title = unidecode(soup.find("h1").text)
+    title_box = soup.find("h1")
+    if title_box is None or not title_box.text.strip():
+        raise RuntimeError(f"Missing or empty title for {song}")
+    base_title = unidecode(title_box.text)
+    title_lines = base_title.splitlines()
+    if (
+        not title_lines or not title_lines[0].strip()
+        or any(line.strip() for line in title_lines[1:])
+    ):
+        raise RuntimeError(f"Invalid title (expected one nonempty first line) for {song}")
     title = str(counter) + " " + base_title.upper()
     print(title)
     lyrics_box = soup.find("div", class_="elementor-widget-theme-post-content")
     if not lyrics_box:
         continue
-    lyrics_stanzas = lyrics_box.find_all("p")
+    lyrics_stanzas = [stanza.text for stanza in lyrics_box.find_all("p")]
+    if not any(unidecode(stanza).strip() for stanza in lyrics_stanzas):
+        raise RuntimeError(f"No nonblank lyric paragraphs for {song}")
     lyrics = title
     for stanza in lyrics_stanzas:
-        lyrics += "\n\n" + stanza.text
+        lyrics += "\n\n" + stanza
     links = str(counter)
     resources_box = soup.find("div", class_="song_resources")
+    if resources_box is None:
+        raise RuntimeError(f"Missing resources box for {song}")
     resources = resources_box.find_all("a", href=True)
     for link in resources:
         if link.text and link.attrs.get("href"):
             links += "\n" + link.text + "|" + link.attrs.get("href")
     buy_box = soup.find("div", class_="song_listen-buy")
+    if buy_box is None:
+        raise RuntimeError(f"Missing listen/buy box for {song}")
     buys = buy_box.find_all("a", href=True)
     for link in buys:
         if link.text and link.attrs.get("href"):
@@ -101,3 +241,7 @@ for song, soup in song_links.items():
     media.write(unidecode(links))
     media.write("\n\n")
     counter += 1
+
+publish_outputs(book.getvalue(), media.getvalue(), counter - 1)
+book.close()
+media.close()
