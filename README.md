@@ -15,5 +15,5 @@ A serverless Telegram bot for church members to search for song lyrics, musical 
 - **Compute**: AWS Lambda running Python 3.14 on `arm64`, exposed via Lambda Function URLs with asynchronous self-invocation for Telegram webhooks.
 - **Storage**: AWS DynamoDB for user state, live Community sessions, search recents, and audit logs.
 - **Monitoring**: CloudWatch alarms with an isolated notification Lambda, retry backoff, and an encrypted dead-letter queue.
-- **CI/CD**: GitHub Actions using AWS OIDC authentication — auto-deploying to staging on push to `main` and manually dispatched to production.
+- **CI/CD**: Pull requests targeting `main` run build, tests and catalog sanity checks without AWS access. A separate GitHub Actions workflow uses AWS OIDC authentication to deploy to staging on push to `main` and to production only by manual dispatch.
 - **Testing**: Comprehensive automated suite (`pytest tests`) with mocked AWS and Telegram services.

@@ -138,3 +138,23 @@ def test_deploy_role_can_manage_the_notifier_and_failure_queue():
     assert any("${StackName}-staging-alert-role" in arn for arn in roles)
     actions = next(s["Action"] for s in statements if s.get("Sid") == "StackResources")
     assert "sqs:CreateQueue" in actions and "sqs:GetQueueAttributes" in actions
+
+
+def test_pull_request_validation_is_isolated_from_deploy():
+    validation = yaml.load((ROOT / ".github/workflows/validate.yml").read_text(), Loader=yaml.BaseLoader)
+    deployment = yaml.load((ROOT / ".github/workflows/deploy.yml").read_text(), Loader=yaml.BaseLoader)
+    assert set(validation) == {"name", "on", "permissions", "concurrency", "jobs"}
+    assert validation["on"] == {"pull_request": {"branches": ["main"]}}
+    assert validation["permissions"] == {"contents": "read"}
+    assert set(validation["jobs"]) == {"validate"}
+    job = validation["jobs"]["validate"]
+    assert set(job) == {"runs-on", "timeout-minutes", "steps"}
+    deploy_job = deployment["jobs"]["deploy"]
+    assert job["runs-on"] == deploy_job["runs-on"]
+    deploy_steps = deploy_job["steps"]
+    checkout = next(step for step in deploy_steps if step.get("uses", "").startswith("actions/checkout@"))
+    checkout = {"uses": checkout["uses"], "with": {"persist-credentials": "false"}}
+    setup_python = next(step for step in deploy_steps if step.get("uses", "").startswith("actions/setup-python@"))
+    expected_checks = ("Build layer and function", "Unit tests (DynamoDB mocked)", "Sanity-check generated data")
+    checks = [next(step for step in deploy_steps if step.get("name") == name) for name in expected_checks]
+    assert job["steps"] == [checkout, setup_python, *checks]

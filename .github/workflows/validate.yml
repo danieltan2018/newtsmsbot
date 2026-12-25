@@ -1,0 +1,48 @@
+name: Validate pull requests
+
+# Test the proposed merge before any deployment. This workflow is deliberately
+# separate from deploy.yml and has no AWS credentials or deployment environment.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.14"
+
+      - name: Build layer and function
+        run: |
+          python3 -m pip install --quiet unidecode==1.4.0
+          scripts/build.sh
+
+      - name: Unit tests (DynamoDB mocked)
+        run: |
+          python3 -m pip install --quiet -r requirements-dev.txt
+          python3 -m pytest tests -q
+
+      - name: Sanity-check generated data
+        run: |
+          cd lambda && python3 - <<'PY'
+          import cache, lookup
+          assert len(cache.SONGS) == len(cache.TITLES) >= 3700, len(cache.SONGS)
+          assert all(k in cache.SONGS for k in cache.SCORES), "score without song"
+          assert all(k in cache.SONGS for k in cache.MP3), "mp3 without song"
+          assert all(k.split(" ")[1].isdigit() for k in cache.CHORDS), "bad chord key"
+          print("ok:", len(cache.SONGS), "songs")
+          PY
