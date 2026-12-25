@@ -63,6 +63,8 @@ ASYNC_KEY = "asyncUpdate"
 COMMUNITY_ENABLED = os.getenv("COMMUNITY_ENABLED", "false").lower() == "true"
 
 ALPHA_ONLY = re.compile("[^A-Z ]")
+SONG_NUMBER = re.compile(r"(?:(?P<book>[A-Z]+)\s*)?(?P<number>[0-9]+)")
+SONG_BOOKS = frozenset(key.partition(" ")[0] for key in SONGS)
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 _invocation_deadline = ContextVar("invocation_deadline", default=None)
@@ -364,12 +366,26 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     raw_message = update.message.text
     message = unidecode(raw_message).replace("\n", " ").strip().upper()
-    hint = message.startswith("TSMS")
-    if message.isnumeric():  # handle default book
-        message = "TSMS " + str(int(message))
+    hint = False
     song_number = None
     results = []
-    if message in SONGS:  # match song number
+    number_match = SONG_NUMBER.fullmatch(message)
+    # Only a known book code or a bare number is an explicit song ID.
+    # Numbered titles with other prefixes still take the ordinary title/lyrics path.
+    if number_match and (
+        number_match["book"] is None or number_match["book"] in SONG_BOOKS
+    ):
+        book = number_match["book"] or "TSMS"
+        number = number_match["number"].lstrip("0") or "0"
+        canonical = f"{book} {number}"
+        # Prefer the literal key if a catalog has retained a zero-padded ID.
+        if message in SONGS:
+            song_number = message
+        elif canonical in SONGS:
+            song_number = canonical
+        hint = number_match["book"] == "TSMS"
+        # A missing explicit ID is not a title or lyric query.
+    elif message in SONGS:
         song_number = message
     else:  # match title
         clean_message = ALPHA_ONLY.sub("", message).strip()
