@@ -10,12 +10,13 @@ import lambda_function as lf
 
 @pytest.fixture
 def search_harness(monkeypatch):
-    monkeypatch.setattr(lf, "SONGS", {"TSMS 1": "", "HGG 12": "", "G 7": ""})
+    monkeypatch.setattr(lf, "SONGS", {"TSMS 1": "", "HGG 12": "", "G 7": "", "G 004": ""})
     monkeypatch.setattr(lf, "SONG_BOOKS", frozenset({"TSMS", "HGG", "G"}))
-    monkeypatch.setattr(lf, "TITLES", {"TSMS 1": "Sample One", "HGG 12": "Sample Two", "G 7": "Sample Three"})
+    monkeypatch.setattr(lf, "TITLES", {"TSMS 1": "Sample One", "HGG 12": "Sample Two", "G 7": "Sample Three", "G 004": "Sample Four"})
     monkeypatch.setattr(lf, "TITLES_LOOKUP", {"SAMPLE ONE": ["TSMS 1", "HGG 12"], "PSALM": ["G 7"]})
     monkeypatch.setattr(lf, "getDbUser", Mock(return_value={}))
-    monkeypatch.setattr(lf, "require_registration", AsyncMock(return_value=True))
+    registration = AsyncMock(return_value=True)
+    monkeypatch.setattr(lf, "require_registration", registration)
     send = AsyncMock()
     reply = AsyncMock()
     state = AsyncMock()
@@ -25,13 +26,17 @@ def search_harness(monkeypatch):
     monkeypatch.setattr(lf, "updateState", state)
     monkeypatch.setattr(lf.process, "extract", fuzzy)
 
-    def run(text):
+    def run(text, *, registered=True):
+        registration.return_value = registered
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=1),
             message=SimpleNamespace(text=text, reply_chat_action=AsyncMock()),
         )
         asyncio.run(lf.search(update, SimpleNamespace()))
-        state.assert_awaited_once()
+        if registered:
+            state.assert_awaited_once()
+        else:
+            state.assert_not_awaited()
         return send, reply, fuzzy
 
     return run
@@ -44,6 +49,7 @@ def search_harness(monkeypatch):
     ("HGG 12", "HGG 12", False),
     ("hgg\t0012", "HGG 12", False),
     ("G7", "G 7", False),
+    ("G 004", "G 004", False),
 ])
 def test_exact_song_number(search_harness, query, expected, hint):
     send, reply, fuzzy = search_harness(query)
@@ -84,3 +90,10 @@ def test_fuzzy_lyrics_remain_available(search_harness):
     fuzzy.assert_called_once()
     send.assert_not_awaited()
     assert reply.await_args.args[2] == "SEARCH_RESULTS"
+
+
+def test_registration_denied_has_no_search_side_effects(search_harness):
+    send, reply, fuzzy = search_harness("TSMS 1", registered=False)
+    send.assert_not_awaited()
+    reply.assert_not_awaited()
+    fuzzy.assert_not_called()
