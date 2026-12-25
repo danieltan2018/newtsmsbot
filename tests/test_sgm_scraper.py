@@ -32,7 +32,7 @@ def listing(links, next_page=None):
 
 def song_document(title, *, missing=None, body="synthetic first line\nsecond line", resource_label=None):
     lyrics = Mock()
-    lyrics.find_all.return_value = [SimpleNamespace(text=body)]
+    lyrics.find_all.return_value = [SimpleNamespace(text=body)] if body is not None else []
     resources = Mock()
     resources.find_all.return_value = (
         [SimpleNamespace(text=resource_label, attrs={"href": "https://example.org/resource"})]
@@ -204,13 +204,40 @@ class SGMScraperFetchTests(unittest.TestCase):
         )
 
     def test_empty_and_unexpected_numbered_body_preserve_pair(self):
-        for body in (" ", "synthetic line\n\n99 unexpected catalog-like header"):
+        for body, message in (
+            (" ", "No nonblank lyric paragraphs"),
+            (None, "No nonblank lyric paragraphs"),
+            ("synthetic line\n\n99 unexpected catalog-like header", "Unexpected SGM record numbers"),
+        ):
             with self.subTest(body=body):
                 self.run_with_fixtures(
                     {BASE: response(200, b"listing"), BASE + "a/": response(200, b"song")},
                     {b"listing": listing([BASE + "a/"]), b"song": song_document("Sample", body=body)},
-                    error=(RuntimeError, "Unexpected SGM record numbers or empty record body"),
+                    error=(RuntimeError, message),
                 )
+
+    def test_multiline_title_preserves_existing_pair(self):
+        for title in ("\nExample title", "Example title\nExtra"):
+            with self.subTest(title=title):
+                self.run_with_fixtures(
+                    {BASE: response(200, b"listing"), BASE + "a/": response(200, b"song")},
+                    {
+                        b"listing": listing([BASE + "a/"]),
+                        b"song": song_document(title, body="synthetic first line\nsecond line"),
+                    },
+                    error=(RuntimeError, "Invalid title"),
+                )
+
+    def test_benign_trailing_title_whitespace_keeps_existing_rendering(self):
+        catalog, media = self.run_with_fixtures(
+            {BASE: response(200, b"listing"), BASE + "a/": response(200, b"song")},
+            {
+                b"listing": listing([BASE + "a/"]),
+                b"song": song_document("Example title\n"),
+            },
+        )
+        self.assertEqual(catalog, "1 EXAMPLE TITLE\n\n\nsynthetic first line\nsecond line\n\n")
+        self.assertEqual(media, "1\n\n")
 
     def test_malformed_link_row_preserves_existing_pair(self):
         self.run_with_fixtures(
