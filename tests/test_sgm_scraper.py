@@ -63,6 +63,7 @@ class SGMScraperFetchTests(unittest.TestCase):
 
             def get(url, **kwargs):
                 self.assertEqual(kwargs["timeout"], (10, 30))
+                self.assertFalse(kwargs["allow_redirects"])
                 fixture = responses[url]
                 if isinstance(fixture, Exception):
                     raise fixture
@@ -102,6 +103,36 @@ class SGMScraperFetchTests(unittest.TestCase):
             {BASE: response(200, b"listing")}, {b"listing": listing([])},
             error=(RuntimeError, "No song links found"),
         )
+
+    def test_redirect_and_off_origin_pagination_preserve_outputs(self):
+        self.run_with_fixtures(
+            {BASE: response(302, b"redirect")}, {},
+            error=(RuntimeError, "HTTP 302"),
+        )
+        self.run_with_fixtures(
+            {BASE: response(200, b"listing")},
+            {b"listing": listing([BASE + "a/"], next_page="https://example.org/list")},
+            error=(RuntimeError, "outside catalog site"),
+        )
+
+    def test_relative_next_page_preserves_order(self):
+        catalog, media = self.run_with_fixtures(
+            {
+                BASE: response(200, b"listing"),
+                BASE + "page/2/": response(200, b"listing2"),
+                BASE + "a/": response(200, b"song1"),
+                BASE + "b/": response(200, b"song2"),
+            },
+            {
+                b"listing": listing([BASE + "a/"], next_page="page/2/"),
+                b"listing2": listing([BASE + "b/"]),
+                b"song1": song_document("First example"),
+                b"song2": song_document("Second example"),
+            },
+        )
+        self.assertTrue(catalog.startswith("1 FIRST EXAMPLE"))
+        self.assertIn("2 SECOND EXAMPLE", catalog)
+        self.assertEqual(media, "1\n\n2\n\n")
 
     def test_cyclic_listing_preserves_both_outputs(self):
         self.run_with_fixtures(
