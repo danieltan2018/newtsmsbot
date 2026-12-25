@@ -30,16 +30,22 @@ def listing(links, next_page=None):
     return soup
 
 
-def song_document(title):
+def song_document(title, *, missing=None, body="synthetic first line\nsecond line", resource_label=None):
     lyrics = Mock()
-    lyrics.find_all.return_value = [SimpleNamespace(text="synthetic first line\nsecond line")]
+    lyrics.find_all.return_value = [SimpleNamespace(text=body)]
     resources = Mock()
-    resources.find_all.return_value = []
+    resources.find_all.return_value = (
+        [SimpleNamespace(text=resource_label, attrs={"href": "https://example.org/resource"})]
+        if resource_label is not None else []
+    )
     buy = Mock()
     buy.find_all.return_value = []
     soup = Mock()
     soup.find.side_effect = [
-        SimpleNamespace(text=title), lyrics, resources, buy, None
+        None if missing == "title" else SimpleNamespace(text=title),
+        None if missing == "lyrics" else lyrics,
+        None if missing == "resources" else resources,
+        None if missing == "buy" else buy, None
     ]
     return soup
 
@@ -49,9 +55,11 @@ def response(status, content):
 
 
 class SGMScraperFetchTests(unittest.TestCase):
-    def run_with_fixtures(self, responses, documents, *, error=None):
+    def run_with_fixtures(self, responses, documents, *, error=None, prior_pair=None):
         old_song = b"1 PREVIOUS\n\nlocal test content\n\n"
         old_media = b"1\nExample resource|https://example.org\n\n"
+        if prior_pair is not None:
+            old_song, old_media = prior_pair
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "books").mkdir()
@@ -92,6 +100,8 @@ class SGMScraperFetchTests(unittest.TestCase):
             if error is not None:
                 self.assertEqual(song_path.read_bytes(), old_song)
                 self.assertEqual(media_path.read_bytes(), old_media)
+                self.assertEqual(list(song_path.parent.iterdir()), [song_path])
+                self.assertEqual(list(media_path.parent.iterdir()), [media_path])
             return song_path.read_text(), media_path.read_text()
 
     def test_listing_http_error_and_empty_page_preserve_both_outputs(self):
@@ -168,6 +178,85 @@ class SGMScraperFetchTests(unittest.TestCase):
             {b"listing": listing([BASE + "a/"])},
             error=(OSError, "timeout"),
         )
+
+    def test_malformed_http_200_detail_preserves_both_outputs(self):
+        for missing in ("title", "resources", "buy"):
+            with self.subTest(missing=missing):
+                self.run_with_fixtures(
+                    {
+                        BASE: response(200, b"listing"),
+                        BASE + "a/": response(200, b"song1"),
+                        BASE + "b/": response(200, b"song2"),
+                    },
+                    {
+                        b"listing": listing([BASE + "a/", BASE + "b/"]),
+                        b"song1": song_document("First example"),
+                        b"song2": song_document("Second example", missing=missing),
+                    },
+                    error=(RuntimeError, "Missing"),
+                )
+
+    def test_all_no_lyrics_skips_preserve_existing_pair(self):
+        self.run_with_fixtures(
+            {BASE: response(200, b"listing"), BASE + "a/": response(200, b"song")},
+            {b"listing": listing([BASE + "a/"]), b"song": song_document("Skipped", missing="lyrics")},
+            error=(RuntimeError, "No SGM records"),
+        )
+
+    def test_empty_and_unexpected_numbered_body_preserve_pair(self):
+        for body in (" ", "synthetic line\n\n99 unexpected catalog-like header"):
+            with self.subTest(body=body):
+                self.run_with_fixtures(
+                    {BASE: response(200, b"listing"), BASE + "a/": response(200, b"song")},
+                    {b"listing": listing([BASE + "a/"]), b"song": song_document("Sample", body=body)},
+                    error=(RuntimeError, "Unexpected SGM record numbers or empty record body"),
+                )
+
+    def test_malformed_link_row_preserves_existing_pair(self):
+        self.run_with_fixtures(
+            {BASE: response(200, b"listing"), BASE + "a/": response(200, b"song")},
+            {
+                b"listing": listing([BASE + "a/"]),
+                b"song": song_document("Sample", resource_label="broken\n999\nlabel"),
+            },
+            error=(RuntimeError, "Malformed SGM link row"),
+        )
+
+    def test_shrinking_candidate_rejected_but_skip_policy_retained(self):
+        responses = {
+            BASE: response(200, b"listing"),
+            BASE + "a/": response(200, b"song1"),
+            BASE + "b/": response(200, b"song2"),
+        }
+        def documents():
+            return {
+                b"listing": listing([BASE + "a/", BASE + "b/"]),
+                b"song1": song_document("Skipped", missing="lyrics"),
+                b"song2": song_document("One valid record"),
+            }
+        prior = (
+            b"1 OLD ONE\n\nlocal test body\n\n2 OLD TWO\n\nlocal test body\n\n",
+            b"1\n\n2\n\n"
+        )
+        self.run_with_fixtures(
+            responses, documents(), error=(RuntimeError, "would shrink"), prior_pair=prior
+        )
+        catalog, media = self.run_with_fixtures(responses, documents())
+        self.assertTrue(catalog.startswith("1 ONE VALID RECORD"))
+        self.assertEqual(media, "1\n\n")
+
+    def test_second_stage_failure_preserves_both_outputs(self):
+        real_temp = tempfile.NamedTemporaryFile
+        def stage(*args, **kwargs):
+            if kwargs["prefix"].startswith(".sgm_links"):
+                raise OSError("synthetic staging failure")
+            return real_temp(*args, **kwargs)
+        with patch("tempfile.NamedTemporaryFile", side_effect=stage):
+            self.run_with_fixtures(
+                {BASE: response(200, b"listing"), BASE + "a/": response(200, b"song")},
+                {b"listing": listing([BASE + "a/"]), b"song": song_document("Sample")},
+                error=(OSError, "synthetic staging failure"),
+            )
 
     def test_success_preserves_original_rendering_and_link_alignment(self):
         catalog, media = self.run_with_fixtures(
