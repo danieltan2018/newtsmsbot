@@ -79,6 +79,17 @@ class GettyScraperSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Repeated listing page"):
             collect_song_links(fixture_fetch({START_URL: listing(["/a"], START_URL)}))
 
+    def test_malformed_product_card_preserves_existing_catalog(self):
+        for missing_href in (None, "", " "):
+            with self.subTest(missing_href=missing_href), tempfile.TemporaryDirectory() as temp:
+                target = Path(temp) / "catalog.txt"
+                old = b"1 PREVIOUS\n\nold test body\n\n"
+                target.write_bytes(old)
+                fetch = fixture_fetch({START_URL: listing(["/a", missing_href])})
+                with self.assertRaisesRegex(RuntimeError, "Missing song link in product card 2"):
+                    refresh_catalog(target, fetch, identity)
+                self.assertEqual(target.read_bytes(), old)
+
     def test_listing_nonlocal_link(self):
         with self.assertRaisesRegex(RuntimeError, "outside catalog site"):
             collect_song_links(fixture_fetch({START_URL: listing(["https://example.org/a"])}))
