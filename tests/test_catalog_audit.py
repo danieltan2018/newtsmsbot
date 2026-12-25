@@ -19,6 +19,12 @@ class CatalogAuditTests(unittest.TestCase):
         self.assertTrue(audit("")[1]["errors"])
         self.assertIn("Empty title for record 1", audit("1 \n\ncontent")[1]["errors"])
 
+    def test_noncanonical_record_numbers(self):
+        for spelling in ("001", "１", "9" * 5000):
+            with self.subTest(length=len(spelling)):
+                _, report = audit(f"{spelling} TITLE\n\nbody")
+                self.assertTrue(any("record number" in item for item in report["errors"]))
+
     def test_header_boundary_matches_catalog_loader(self):
         songs, report = audit("1 ALPHA\n\nline of text\n2 is part of the same paragraph\n\n2 BETA\n\nanother line")
         self.assertEqual(report["records"], 2)
@@ -56,9 +62,25 @@ class CatalogAuditTests(unittest.TestCase):
         latest, _ = audit("1 ALPHA\n\none two\nthree!\n\n2 BETA\n\none three")
         report = compare(prev, latest)
         self.assertEqual(report["formatting_or_punctuation_only"], 1)
+        self.assertEqual(report["formatting_changes"][0]["current"], 1)
+        self.assertEqual(report["formatting_changes"][0]["current_lines"], 2)
         self.assertEqual(len(report["word_changes"]), 1)
         self.assertEqual(report["word_changes"][0]["previous_words"], 3)
         self.assertEqual(report["word_changes"][0]["current_words"], 2)
+
+    def test_title_format_and_formatting_only_cli_strict(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "current.txt"
+            old = Path(temp) / "old.txt"
+            old.write_text("1 ALPHA-TITLE\n\nA long enough synthetic paragraph for an entirely unremarkable test case without any suspicious data.", encoding="utf-8")
+            path.write_text("1 ALPHA TITLE\n\nA long enough synthetic paragraph\n\nfor an entirely unremarkable test case without any suspicious data.", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main([str(path), "--previous", str(old), "--strict"]), 1)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["warnings"], {})
+            self.assertEqual(report["comparison"]["title_changes"], [{"previous": 1, "current": 1}])
+            self.assertEqual(report["comparison"]["formatting_changes"][0]["current_stanzas"], 2)
 
     def test_cli_does_not_modify_local_file(self):
         text = "1 SAMPLE\n\nstatus pending\n\n"
