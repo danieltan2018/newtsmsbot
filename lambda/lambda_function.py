@@ -453,11 +453,11 @@ def make_ppt(song_number):
             break
     if chorus is not None:
         i = chorus + 2
-        while True:
+        # Repeat only after a subsequent stanza; a final chorus already
+        # has its own slide and must not be duplicated.
+        while i <= len(text):
             text.insert(i, stanza)
             i += 2
-            if i > len(text):
-                break
 
     blank_slide_layout = prs.slide_layouts[6]
     slide = prs.slides.add_slide(blank_slide_layout)
