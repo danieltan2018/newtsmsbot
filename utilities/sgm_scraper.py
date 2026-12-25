@@ -1,5 +1,6 @@
 import re
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -16,7 +17,7 @@ REQUEST_TIMEOUT = (10, 30)
 
 
 def fetch_soup(url):
-    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT, allow_redirects=False)
     if not 200 <= response.status_code < 300:
         raise RuntimeError(f"HTTP {response.status_code} at {url}")
     return BeautifulSoup(response.content, "html.parser")
@@ -41,6 +42,10 @@ def get_song_links(url):
         next_url = next_page.attrs.get("href")
         if not next_url:
             raise RuntimeError(f"Missing next-page link at {url}")
+        next_url = urljoin(url, next_url)
+        target = urlsplit(next_url)
+        if target.scheme != "https" or target.netloc != urlsplit(base_url).netloc:
+            raise RuntimeError(f"Unexpected listing link outside catalog site: {next_url}")
         return next_url
     return None
 
