@@ -43,7 +43,15 @@ def parse_catalog(text: str) -> tuple[list[Song], list[str]]:
         if previous_blank and match:
             if current is not None:
                 songs.append(Song(*current, "\n".join(body)))
-            current = int(match[1]), match[2].strip()
+            spelling = match[1]
+            try:
+                number = int(spelling)
+            except ValueError:
+                number = 0
+                errors.append(f"Invalid record number at line {line_number}")
+            if spelling != str(number):
+                errors.append(f"Noncanonical record number at line {line_number}")
+            current = number, match[2]
             body = []
         elif current is None:
             if line.strip():
@@ -58,7 +66,7 @@ def parse_catalog(text: str) -> tuple[list[Song], list[str]]:
     for expected, song in enumerate(songs, start=1):
         if song.number != expected:
             errors.append(f"Non-sequential number {song.number}; expected {expected}")
-        if not song.title:
+        if not song.title.strip():
             errors.append(f"Empty title for record {song.number}")
         if not song.body.strip():
             errors.append(f"Empty body for record {song.number}")
@@ -114,7 +122,8 @@ def audit(text: str) -> tuple[list[Song], dict]:
         ],
         "irregular_title_spacing": [
             song.number for song in songs
-            if re.search(r" {2,}|[ \t]+[)]|[(][ \t]+", song.title)
+            if song.title != song.title.strip()
+            or re.search(r" {2,}|[ \t]+[)]|[(][ \t]+", song.title)
         ],
         "duplicate_title_groups": duplicate_groups(
             songs, lambda song: normalized(song.title)
@@ -150,7 +159,7 @@ def compare(previous: list[Song], current: list[Song]) -> dict:
             old_body = normalized(former.body)
             for j, latest in enumerate(new):
                 new_body = normalized(latest.body)
-                raw_equal = former.body.strip() == latest.body.strip()
+                raw_equal = former.body == latest.body
                 equal = old_body == new_body
                 similarity = (
                     1.0
@@ -173,7 +182,20 @@ def compare(previous: list[Song], current: list[Song]) -> dict:
         missing.extend(song.number for i, song in enumerate(old) if i not in used_old)
         added.extend(song.number for j, song in enumerate(new) if j not in used_new)
     changed = []
+    formatting_changes = []
+    title_changes = []
     for former, latest, raw_equal, equal, similarity in matched:
+        if former.title != latest.title:
+            title_changes.append({"previous": former.number, "current": latest.number})
+        if equal and not raw_equal:
+            formatting_changes.append({
+                "previous": former.number,
+                "current": latest.number,
+                "previous_lines": len(former.body.strip().splitlines()),
+                "current_lines": len(latest.body.strip().splitlines()),
+                "previous_stanzas": len(re.split(r"\n[ \t]*\n(?:[ \t]*\n)*", former.body.strip())),
+                "current_stanzas": len(re.split(r"\n[ \t]*\n(?:[ \t]*\n)*", latest.body.strip())),
+            })
         if not equal:
             changed.append({
                 "previous": former.number,
@@ -188,6 +210,8 @@ def compare(previous: list[Song], current: list[Song]) -> dict:
         "formatting_or_punctuation_only": sum(
             equal and not raw for _, _, raw, equal, _ in matched
         ),
+        "formatting_changes": sorted(formatting_changes, key=lambda item: item["current"]),
+        "title_changes": sorted(title_changes, key=lambda item: item["current"]),
         "word_changes": sorted(changed, key=lambda item: item["current"]),
         "renumbered": [
             [former.number, latest.number]
@@ -206,7 +230,7 @@ def main(argv=None):
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit nonzero also on warnings, missing records, renumbering or word changes",
+        help="Exit nonzero also on warnings, missing records or changes to matched records",
     )
     args = parser.parse_args(argv)
     try:
@@ -221,6 +245,7 @@ def main(argv=None):
             report["comparison"] = detail = compare(previous, current)
             strict_issues |= bool(
                 detail["word_changes"] or detail["missing_previous_numbers"] or detail["renumbered"]
+                or detail["formatting_changes"] or detail["title_changes"]
             )
     except (OSError, UnicodeError) as exc:
         parser.exit(2, f"Could not read input catalog: {exc}\n")
