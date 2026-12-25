@@ -41,10 +41,12 @@ def collect_song_links(fetch_page):
         visited.add(url)
         soup = fetch_page(url)
         links = []
-        for title in soup.find_all("div", {"class": "songs-product-box"}):
+        for index, title in enumerate(soup.find_all("div", {"class": "songs-product-box"}), start=1):
             link = title.find("a", href=True)
-            if link and link.attrs.get("href"):
-                links.append(own_url(url, link.attrs["href"]))
+            href = link.attrs.get("href") if link else None
+            if not href or not href.strip():
+                raise RuntimeError(f"Missing song link in product card {index} at {url}")
+            links.append(own_url(url, href))
         if not links:
             raise RuntimeError(f"No song links found at {url}")
         song_links.extend(links)
