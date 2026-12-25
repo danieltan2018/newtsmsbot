@@ -183,17 +183,23 @@ for song, soup in song_links.items():
     if title_box is None or not title_box.text.strip():
         raise RuntimeError(f"Missing or empty title for {song}")
     base_title = unidecode(title_box.text)
-    if not base_title.strip():
-        raise RuntimeError(f"Empty normalized title for {song}")
+    title_lines = base_title.splitlines()
+    if (
+        not title_lines or not title_lines[0].strip()
+        or any(line.strip() for line in title_lines[1:])
+    ):
+        raise RuntimeError(f"Invalid title (expected one nonempty first line) for {song}")
     title = str(counter) + " " + base_title.upper()
     print(title)
     lyrics_box = soup.find("div", class_="elementor-widget-theme-post-content")
     if not lyrics_box:
         continue
-    lyrics_stanzas = lyrics_box.find_all("p")
+    lyrics_stanzas = [stanza.text for stanza in lyrics_box.find_all("p")]
+    if not any(unidecode(stanza).strip() for stanza in lyrics_stanzas):
+        raise RuntimeError(f"No nonblank lyric paragraphs for {song}")
     lyrics = title
     for stanza in lyrics_stanzas:
-        lyrics += "\n\n" + stanza.text
+        lyrics += "\n\n" + stanza
     links = str(counter)
     resources_box = soup.find("div", class_="song_resources")
     if resources_box is None:
