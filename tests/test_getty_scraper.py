@@ -63,6 +63,15 @@ class GettyScraperSafetyTests(unittest.TestCase):
             fetch_document(START_URL, get, parse)
         parse.assert_not_called()
         self.assertEqual(get.call_args.kwargs["timeout"], TIMEOUT)
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+    def test_redirect_is_not_followed_or_parsed(self):
+        get = Mock(return_value=SimpleNamespace(status_code=302, content=b"redirect"))
+        parse = Mock()
+        with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
+            fetch_document(START_URL, get, parse)
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        parse.assert_not_called()
 
     def test_listing_guards_empty_and_cycle(self):
         with self.assertRaisesRegex(RuntimeError, "No song links"):
