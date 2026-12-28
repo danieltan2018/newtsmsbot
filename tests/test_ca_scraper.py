@@ -1,0 +1,192 @@
+"""Synthetic structural regressions for CityAlight's manual scraper."""
+
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from bs4 import BeautifulSoup
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utilities"))
+from ca_scraper import BASE_URL, START_URL, TIMEOUT, fetch_document, refresh_catalog
+
+
+def parse(markup):
+    return BeautifulSoup(markup, "html.parser")
+
+
+def album_listing(*paths):
+    return parse('<div class="album">' + "".join(
+        f'<a href="{path}">Synthetic item</a>' for path in paths
+    ) + '</div>')
+
+
+def column(label, body, heading_index=5):
+    # The numeric class varies; the heading/sibling relationship is stable.
+    return (
+        '<div class="et_pb_column">'
+        f'<div class="et_pb_module et_pb_text et_pb_text_{heading_index}">'
+        '<div class="et_pb_text_inner"><p>' + label + '</p></div></div>'
+        f'<div class="et_pb_module et_pb_text et_pb_text_{heading_index + 1}">'
+        '<div class="et_pb_text_inner">' + body + '</div></div></div>'
+    )
+
+
+def song_page(title, columns):
+    return parse(
+        '<div class="album-title et_pb_text"><div class="et_pb_text_inner">'
+        + title + '</div></div>' + columns
+        + '<div class="album"><a href="https://example.org/resource">Resource</a></div>'
+    )
+
+
+def transliterate(text):
+    # A conspicuous stand-in for transliteration isolates the preservation rule.
+    return text.encode("ascii", "replace").decode("ascii")
+
+
+class CityAlightScraperTests(unittest.TestCase):
+    def run_refresh(self, pages, *, error=None, prior=None):
+        old_book, old_media = prior or (
+            b"1 PREVIOUS\n\nsynthetic prior body\n\n", b"1\n\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            book = Path(directory) / "CA.txt"
+            media = Path(directory) / "ca_links.txt"
+            book.write_bytes(old_book)
+            media.write_bytes(old_media)
+            if error:
+                with self.assertRaisesRegex(*error):
+                    refresh_catalog(pages.__getitem__, transliterate, book, media)
+                self.assertEqual(book.read_bytes(), old_book)
+                self.assertEqual(media.read_bytes(), old_media)
+                self.assertEqual(sorted(p.name for p in Path(directory).iterdir()),
+                                 ["CA.txt", "ca_links.txt"])
+                return None
+            count = refresh_catalog(pages.__getitem__, transliterate, book, media)
+            return count, book.read_text(), media.read_text()
+
+    def test_explicit_simplified_body_instead_of_module_seven_heading(self):
+        listing = album_listing("/song/example-mandarin/")
+        url = BASE_URL + "/song/example-mandarin/"
+        columns = (
+            column("Traditional Lyrics", "<p>繁體甲<br>繁體乙</p>", 5)
+            + column("Simplified Lyrics", "<p><strong>Verse 1</strong><br>简体甲<br>简体乙</p>", 7)
+        )
+        count, book, media = self.run_refresh({
+            START_URL: listing, url: song_page("Example (Mandarin )", columns),
+        })
+        self.assertEqual(count, 1)
+        self.assertEqual(book, "1 EXAMPLE (MANDARIN)\n\nVerse 1\n简体甲\n简体乙\n\n")
+        self.assertEqual(media, "1\nResource|https://example.org/resource\n\n")
+
+    def test_actual_script_preserved_without_mandarin_title_marker(self):
+        url = BASE_URL + "/song/example/"
+        count, book, _ = self.run_refresh({
+            START_URL: album_listing("/song/example/"),
+            url: song_page("示例", column("Lyrics", "<p>示例甲<br>示例乙</p>", 19)),
+        })
+        self.assertEqual(count, 1)
+        self.assertEqual(book, "1 示例\n\n示例甲\n示例乙\n\n")
+
+    def test_single_traditional_body_and_pinyin_are_not_transliterated(self):
+        url = BASE_URL + "/song/example/"
+        _, book, _ = self.run_refresh({
+            START_URL: album_listing("/song/example/"),
+            url: song_page("Example", column("Traditional Lyrics",
+                                            "<p>nǐ hǎo<br>shì lì</p>", 12)),
+        })
+        self.assertEqual(book, "1 EXAMPLE\n\nnǐ hǎo\nshì lì\n\n")
+
+    def test_generic_heading_and_inline_text_preserve_stanzas_and_order(self):
+        url = BASE_URL + "/song/example/"
+        _, book, _ = self.run_refresh({
+            START_URL: album_listing("/song/example/"),
+            url: song_page("Example (Edition )",
+                           column("Lyrics", "<p><strong>Verse 1</strong><br>One <em>phrase</em>"
+                                            "<br>Second line</p><p>Third line<br>Fourth line</p>", 23)),
+        })
+        self.assertEqual(book, "1 EXAMPLE (EDITION)\n\nVerse 1\nOne phrase\nSecond line"
+                               "\n\nThird line\nFourth line\n\n")
+
+    def test_missing_ambiguous_or_misplaced_heading_does_not_publish(self):
+        url = BASE_URL + "/song/example/"
+        for columns, expected in (
+            (column("Unrecognized", "<p>Line A<br>Line B</p>"), "semantic lyrics heading"),
+            (column("Lyrics", "<p>Line A<br>Line B</p>") * 2, "Ambiguous lyrics heading"),
+            ('<div class="et_pb_column"><div class="et_pb_text">Lyrics</div></div>'
+             '<div class="et_pb_column"><div class="et_pb_text"><p>Line A<br>Line B</p></div></div>',
+             "same column"),
+            (column("Lyrics", "<p>Only a heading</p>"), "insufficient lyric lines"),
+            (column("Lyrics", "<div>Outside text</div><p>Line A<br>Line B</p>"),
+             "text outside"),
+            (column("Lyrics", "<p>First paragraph<p>Nested paragraph</p></p>"),
+             "paragraph structure"),
+        ):
+            with self.subTest(expected=expected):
+                self.run_refresh({
+                    START_URL: album_listing("/song/example/"),
+                    url: song_page("Example", columns),
+                }, error=(RuntimeError, expected))
+
+    def test_empty_listing_and_invalid_title_do_not_replace_pair(self):
+        self.run_refresh({START_URL: album_listing()}, error=(RuntimeError, "No song links"))
+        url = BASE_URL + "/song/example/"
+        self.run_refresh({
+            START_URL: album_listing("/song/example/"),
+            url: song_page("Example<br>Other title", column("Lyrics", "<p>Line A<br>Line B</p>")),
+        }, error=(RuntimeError, "Invalid title"))
+
+    def test_later_failure_preserves_pair_and_deduplication_order(self):
+        listing = album_listing("/song/a/", BASE_URL + "/song/a/", "/song/b/")
+        good = song_page("Example A", column("Lyrics", "<p>Line A<br>Line B</p>"))
+        self.run_refresh({
+            START_URL: listing, BASE_URL + "/song/a/": good,
+            BASE_URL + "/song/b/": song_page("Example B", column("Unrecognized", "<p>Line A</p>")),
+        }, error=(RuntimeError, "semantic lyrics heading"))
+        count, _, media = self.run_refresh({
+            START_URL: listing, BASE_URL + "/song/a/": good,
+            BASE_URL + "/song/b/": song_page("Example B", column("Lyrics", "<p>Line C<br>Line D</p>")),
+        })
+        self.assertEqual(count, 2)
+        self.assertEqual(media.count("Resource|"), 2)
+
+    def test_shrinking_output_and_second_replace_failure_preserve_both_files(self):
+        import os
+        url = BASE_URL + "/song/example/"
+        pages = {START_URL: album_listing("/song/example/"),
+                 url: song_page("Example", column("Lyrics", "<p>Line A<br>Line B</p>"))}
+        self.run_refresh(pages, prior=(
+            b"1 OLD A\n\nold test body\n\n2 OLD B\n\nold test body\n\n", b"1\n\n2\n\n"
+        ), error=(RuntimeError, "would shrink"))
+
+        real_replace = os.replace
+
+        def replace(source, destination):
+            if Path(destination).name == "ca_links.txt" and Path(source).name == "candidate":
+                raise OSError("synthetic second replace error")
+            return real_replace(source, destination)
+
+        with patch("os.replace", side_effect=replace):
+            self.run_refresh(pages, error=(OSError, "synthetic second replace error"))
+
+    def test_http_and_redirect_guards_before_parse(self):
+        for status in (302, 429, 503):
+            with self.subTest(status=status):
+                get = Mock(return_value=SimpleNamespace(status_code=status, content=b"unavailable"))
+                parse_html = Mock()
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                    fetch_document(START_URL, get, parse_html)
+                parse_html.assert_not_called()
+                self.assertEqual(get.call_args.kwargs["timeout"], TIMEOUT)
+                self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+    def test_off_origin_song_link_rejected(self):
+        self.run_refresh({START_URL: album_listing("https://example.org/song/a/")},
+                         error=(RuntimeError, "outside catalog site"))
+
+
+if __name__ == "__main__":
+    unittest.main()

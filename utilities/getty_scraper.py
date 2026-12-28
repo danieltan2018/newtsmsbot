@@ -61,6 +61,77 @@ def collect_song_links(fetch_page):
     return song_links
 
 
+SECTION_LABEL = re.compile(
+    r"(?:verse|chorus|pre[- ]?chorus|bridge|tag|refrain|intro|outro|ending)"
+    r"(?:\s+\d+)?[:.]?", re.IGNORECASE,
+)
+
+
+def normalized_text(text):
+    return " ".join(text.split()).casefold()
+
+
+def render_lyrics(lyrics_box, original_title, transliterate):
+    paragraphs = lyrics_box.find_all("p")
+    if paragraphs:
+        # Only discard a leading standalone bold paragraph that is exactly
+        # the actual product title; variant prefixes and other bold text
+        # remain intact.
+        first = paragraphs[0]
+        strong = first.find("strong", recursive=False)
+        first_text = next((node for node in lyrics_box.strings if node.strip()), None)
+        if (
+            strong is not None
+            and len(first.find_all(recursive=False)) == 1
+            and first.find("br") is None
+            and first_text is not None
+            and any(parent is first for parent in first_text.parents)
+            and normalized_text(strong.get_text()) == normalized_text(first.get_text())
+            and normalized_text(first.get_text()) == normalized_text(original_title)
+            and any(
+                SECTION_LABEL.fullmatch(line.strip())
+                for paragraph in paragraphs[1:]
+                for line in paragraph.get_text(separator="\n").splitlines()
+            )
+        ):
+            first.decompose()
+            paragraphs = lyrics_box.find_all("p")
+
+    # Some rich-text pages encode one line per paragraph and explicit empty
+    # paragraphs between labelled sections. Only apply line mode to that
+    # observed layout; ordinary paragraphs remain stanza boundaries.
+    lines = [paragraph.get_text().strip() for paragraph in paragraphs]
+    line_mode = (
+        paragraphs
+        and all(paragraph.parent is paragraphs[0].parent for paragraph in paragraphs)
+        and not lyrics_box.select("br")
+        and all(len(line.splitlines()) <= 1 for line in lines)
+        and "" in "\n".join(lines).strip().split("\n")
+        and any(SECTION_LABEL.fullmatch(line) for line in lines)
+    )
+    if line_mode:
+        # Preserve any content outside the paragraph list instead of silently
+        # dropping it. The observed line-per-paragraph layout has none.
+        paragraph_nodes = set(id(node) for paragraph in paragraphs for node in paragraph.descendants)
+        if any(node.strip() and id(node) not in paragraph_nodes
+               for node in lyrics_box.strings):
+            line_mode = False
+
+    if line_mode:
+        lyrics = "\n".join(lines)
+    else:
+        # Original paragraph and explicit line-break semantics.
+        for paragraph in paragraphs:
+            paragraph.append("\n\n")
+        for br in lyrics_box.select("br"):
+            br.replace_with("\n")
+        lyrics = lyrics_box.text
+
+    lyrics = transliterate(lyrics).strip()
+    # Limit excess blank lines without removing the stanza separator.
+    return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", lyrics)
+
+
 def build_records(fetch_page, transliterate):
     song_links = collect_song_links(fetch_page)
     seen_bodies = set()
@@ -70,7 +141,8 @@ def build_records(fetch_page, transliterate):
         title_box = soup.find("h1", {"class": "product-title"})
         if title_box is None:
             raise RuntimeError(f"Missing title at {url}")
-        title = transliterate(title_box.text).upper().strip()
+        original_title = title_box.text
+        title = transliterate(original_title).upper().strip()
         title = (
             title.split(" - FEAT")[0]
             .split(" (FEAT")[0]
@@ -90,13 +162,7 @@ def build_records(fetch_page, transliterate):
         if lyrics_box is None:
             raise RuntimeError(f"Missing content container at {url}")
 
-        # Keep the original extraction and spacing rules intact. Changing
-        # source markup interpretation is a separate, data-sensitive task.
-        for p in lyrics_box.find_all(["p"]):
-            p.append("\n\n")
-        for br in lyrics_box.select("br"):
-            br.replace_with("\n")
-        lyrics = transliterate(lyrics_box.text).strip()
+        lyrics = render_lyrics(lyrics_box, original_title, transliterate)
         if "\n" not in lyrics:
             print(f"===== Skipping empty lyrics for {title} =====")
             continue

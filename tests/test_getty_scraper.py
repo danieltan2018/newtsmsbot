@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from bs4 import BeautifulSoup
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utilities"))
 from getty_scraper import (
     BASE_URL, START_URL, TIMEOUT, collect_song_links,
@@ -119,6 +121,73 @@ class GettyScraperSafetyTests(unittest.TestCase):
                 "1 EXAMPLE A\n\nsynthetic first line\nsecond line\n\n"
                 "2 EXAMPLE C\n\nanother first line\nsecond line\n\n",
             )
+
+    def refresh_html(self, title, markup):
+        detail = BeautifulSoup(
+            '<h1 class="product-title">' + title + '</h1>'
+            '<div class="song-lyrics"><div class="content-container">'
+            '<div class="metafield-rich_text_field">' + markup + '</div></div></div>',
+            "html.parser",
+        )
+        pages = {START_URL: listing(["/synthetic"]), BASE_URL + "/synthetic": detail}
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "catalog.txt"
+            self.assertEqual(refresh_catalog(target, fixture_fetch(pages), identity), 1)
+            return target.read_text()
+
+    def test_line_paragraph_layout_uses_explicit_blank_lines_and_keeps_metadata(self):
+        output = self.refresh_html("Sample Title", (
+            '<p><strong>Sample Title</strong></p><p>Unclassified prefix</p><p></p>'
+            '<p>Verse 1</p><p>First <em>synthetic</em> line</p><p>Second line</p><p>&nbsp;</p>'
+            '<p>Chorus</p><p>Third line</p><p>Fourth line</p><p></p><p>Unclassified suffix</p>'
+        ))
+        self.assertEqual(output, "1 SAMPLE TITLE\n\nUnclassified prefix\n\n"
+                                 "Verse 1\nFirst synthetic line\nSecond line\n\n"
+                                 "Chorus\nThird line\nFourth line\n\nUnclassified suffix\n\n")
+
+    def test_br_stanzas_keep_paragraph_boundaries_and_cap_blank_runs(self):
+        output = self.refresh_html("Example", (
+            '<p><strong>Example</strong></p>'
+            '<p>Verse 1<br>First <em>synthetic</em> line<br>Second line</p>'
+            '<p>Chorus<br>Third line<br>Fourth line<br><br><br><br><br>Unclassified suffix</p>'
+        ))
+        self.assertEqual(output, "1 EXAMPLE\n\nVerse 1\nFirst synthetic line\nSecond line\n\n"
+                                 "Chorus\nThird line\nFourth line\n\nUnclassified suffix\n\n")
+
+    def test_ordinary_paragraphs_keep_stanza_boundaries_without_blank_line_pattern(self):
+        output = self.refresh_html("Example", (
+            '<p>First synthetic paragraph</p><p>Second synthetic paragraph</p>'
+        ))
+        self.assertEqual(output, "1 EXAMPLE\n\nFirst synthetic paragraph\n\nSecond synthetic paragraph\n\n")
+
+    def test_title_like_prefix_bold_verses_and_uncertain_metadata_remain(self):
+        for title, lead in (
+            ("Example (Variant)", "<p><strong>Example</strong></p>"),
+            ("Example", "<p><strong>Verse 1</strong></p>"),
+            ("Example", "<p><strong>Example</strong> continuation</p>"),
+        ):
+            with self.subTest(title=title, lead=lead):
+                output = self.refresh_html(title, lead + '<p>Verse 2<br>First line<br>Second line</p>')
+                self.assertIn(BeautifulSoup(lead, "html.parser").get_text(), output)
+        output = self.refresh_html("Example", (
+            '<p><strong>Example</strong></p><p>Unlabelled continuation</p>'
+        ))
+        self.assertIn("\n\nExample\n\nUnlabelled continuation", output)
+
+    def test_text_outside_paragraphs_is_not_silently_discarded(self):
+        output = self.refresh_html("Example", (
+            '<div>Outside metadata</div><p>Verse 1</p><p>First line</p><p></p>'
+            '<p>Verse 2</p><p>Second line</p>'
+        ))
+        self.assertIn("Outside metadata", output)
+        self.assertIn("Verse 1\n\nFirst line", output)
+
+    def test_paragraphs_in_different_containers_do_not_enter_line_mode(self):
+        output = self.refresh_html("Example", (
+            '<div><p>Verse 1</p><p>First line</p><p></p></div>'
+            '<div><p>Verse 2</p><p>Second line</p></div>'
+        ))
+        self.assertIn("Verse 1\n\nFirst line", output)
 
     def test_later_error_preserves_existing_bytes(self):
         old = b"1 PREVIOUS\n\nold test body\n\n"

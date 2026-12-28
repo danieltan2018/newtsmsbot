@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup, CData, NavigableString
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "utilities" / "sgm_scraper.py"
+sys.path.insert(0, str(SCRIPT.parent))
 BASE = "https://sovereigngracemusic.com/music/songs/"
 
 
