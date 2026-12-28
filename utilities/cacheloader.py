@@ -1,11 +1,11 @@
 import json
 import os
 import re
+from urllib.parse import urlsplit
 
 from unidecode import unidecode
 from title_lookup import build_title_lookup
-
-f = open("./lambda/cache.py", "w", encoding="UTF-8")
+from scraper_common import OFFICIAL_PAGE_LABEL
 
 global songs
 songs = {}
@@ -45,6 +45,38 @@ for filename in sorted(x.name for x in os.scandir("./books") if x.is_file()):
         song_lyrics = song_lyrics.strip()
         songs[song_number] = song_lyrics
 
+# Validate the complete source-to-book mapping before writing any cache.
+song_pages = {}
+for book, filename, host in (
+    ("CA", "ca_links.txt", "cityalight.com"),
+    ("SGM", "sgm_links.txt", "sovereigngracemusic.com"),
+    ("G", "g_links.txt", "gettymusic.store"),
+):
+    path = "./media/" + filename
+    expected = {song for song in songs if song.startswith(book + " ")}
+    if not os.path.exists(path):
+        if expected:
+            raise SystemExit(f"Missing official song pages in {path}")
+        continue
+    with open(path, "r", encoding="UTF8") as source:
+        contents = source.read().strip()
+    found = {}
+    for group in re.split(r"\n[ \t]*\n", contents) if contents else []:
+        rows = group.splitlines()
+        if len(rows) != 2 or not rows[0].isnumeric() or rows[1].count("|") != 1:
+            raise SystemExit(f"Malformed official song page group in {path}")
+        song_number = book + " " + rows[0]
+        label, url = rows[1].split("|")
+        parts = urlsplit(url)
+        if (label != OFFICIAL_PAGE_LABEL or song_number in found
+                or song_number not in expected or parts.scheme != "https" or parts.netloc != host):
+            raise SystemExit(f"Invalid official song page for {song_number} in {path}")
+        found[song_number] = url
+    if found.keys() != expected:
+        raise SystemExit(f"Official song page IDs do not match the {book} catalog in {path}")
+    song_pages.update(found)
+
+f = open("./lambda/cache.py", "w", encoding="UTF-8")
 f.write("TITLES = " + json.dumps(titles, ensure_ascii=False) + "\n")
 f.write("SONGS = " + json.dumps(songs, ensure_ascii=False) + "\n")
 
@@ -145,49 +177,7 @@ with open('./media/videos.txt', 'r', encoding='UTF8') as videos_file:
 
 f.write("VIDEOS = " + json.dumps(videos, ensure_ascii=False) + "\n")
 
-global ca_links
-ca_links = {}
-with open("./media/ca_links.txt", "r", encoding="UTF8") as ca_links_file:
-    print("Loading CA Links")
-    song_number = None
-    links = {}
-    for line in ca_links_file:
-        line = line.strip()
-        if not line and song_number != None:
-            ca_links[song_number] = links
-            song_number = None
-            links = {}
-        elif line.isnumeric():
-            song_number = "CA " + line
-        else:
-            line = line.split("|")
-            href = line[1]
-            text = line[0]
-            links[text] = href
-
-f.write("CA_LINKS = " + json.dumps(ca_links, ensure_ascii=False) + "\n")
-
-global sgm_links
-sgm_links = {}
-with open("./media/sgm_links.txt", "r", encoding="UTF8") as sgm_links_file:
-    print("Loading SGM Links")
-    song_number = None
-    links = {}
-    for line in sgm_links_file:
-        line = line.strip()
-        if not line and song_number != None:
-            sgm_links[song_number] = links
-            song_number = None
-            links = {}
-        elif line.isnumeric():
-            song_number = "SGM " + line
-        else:
-            line = line.split("|")
-            href = line[1]
-            text = line[0]
-            links[text] = href
-
-f.write("SGM_LINKS = " + json.dumps(sgm_links, ensure_ascii=False) + "\n")
+f.write("SONG_PAGES = " + json.dumps(song_pages, ensure_ascii=False) + "\n")
 
 d = open("./lambda/lookup.py", "w", encoding="UTF-8")
 alpha = re.compile("[^a-zA-Z ]")

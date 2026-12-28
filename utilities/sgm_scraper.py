@@ -1,12 +1,11 @@
 import io
-import re
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
 from unidecode import unidecode
-from scraper_common import TITLE_BREAK_TAGS, publish_outputs, stanza_text
+from scraper_common import TITLE_BREAK_TAGS, official_page_record, publish_outputs, stanza_text
 
 base_url = "https://sovereigngracemusic.com/music/songs/"
 headers = {
@@ -102,46 +101,9 @@ for song, soup in song_links.items():
     lyrics = title
     for stanza in lyrics_stanzas:
         lyrics += "\n\n" + stanza
-    links = str(counter)
-    resources_box = soup.find("div", class_="song_resources")
-    if resources_box is None:
-        raise RuntimeError(f"Missing resources box for {song}")
-    resources = resources_box.find_all("a", href=True)
-    for link in resources:
-        if link.text and link.attrs.get("href"):
-            links += "\n" + link.text + "|" + link.attrs.get("href")
-    buy_box = soup.find("div", class_="song_listen-buy")
-    if buy_box is None:
-        raise RuntimeError(f"Missing listen/buy box for {song}")
-    buys = buy_box.find_all("a", href=True)
-    for link in buys:
-        if link.text and link.attrs.get("href"):
-            href = link.attrs.get("href")
-            if "open.spotify.com" in href:
-                links += "\n" + "Spotify|" + href
-    video_box = soup.find("div", class_="glide__track")
-    if video_box:
-        videos = video_box.find_all("iframe")
-        for link in videos:
-            video_url = re.search(r"embed\/(.+)\?", link.attrs.get("src"))
-            if not video_url:
-                continue
-            video_id = video_url.group(1)
-            links += (
-                "\n"
-                + "YouTube: "
-                + unidecode(link.attrs.get("title"))
-                .replace("|", "")
-                .lstrip(base_title)
-                .strip("* []")
-                + "|"
-                + "https://www.youtube.com/watch?v="
-                + video_id
-            )
     book.write(unidecode(lyrics))
     book.write("\n\n")
-    media.write(unidecode(links))
-    media.write("\n\n")
+    media.write(official_page_record(counter, base_url + song))
     counter += 1
 
 publish_outputs("./books/SGM.txt", "./media/sgm_links.txt",

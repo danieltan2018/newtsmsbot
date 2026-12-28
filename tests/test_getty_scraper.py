@@ -189,6 +189,105 @@ class GettyScraperSafetyTests(unittest.TestCase):
         ))
         self.assertIn("Verse 1\n\nFirst line", output)
 
+    def test_explicit_boundary_credits_removed_from_both_layouts(self):
+        for markup in (
+            '<p>Words and Music by Synthetic Author<br>Arranged by Synthetic Arranger<br><br>'
+            'Verse 1<br>First line<br>Second line<br><br>(c) 2026 Example Publisher</p>',
+            '<p>Words &amp; Music: Synthetic Author</p><p></p><p>Verse 1</p>'
+            '<p>First line</p><p>Second line</p><p></p><p>Music: Synthetic Author (c) 2026</p>',
+        ):
+            with self.subTest(markup=markup):
+                self.assertEqual(self.refresh_html("Example", markup),
+                                 "1 EXAMPLE\n\nVerse 1\nFirst line\nSecond line\n\n")
+
+    def test_observed_piano_sketches_heading_and_pd_credit_forms(self):
+        output = self.refresh_html("Example Piano Sketches", (
+            '<p><strong>Example</strong></p><p>Words &amp; Music: Synthetic Author<br><br>'
+            'Verse 1<br>First line<br>Second line<br><br>© 2026 Publisher</p>'
+        ))
+        self.assertEqual(output, "1 EXAMPLE PIANO SKETCHES\n\nVerse 1\nFirst line\nSecond line\n\n")
+        output = self.refresh_html("Example", (
+            '<p><strong>Example</strong></p><p>PD words by: Synthetic Author, PD music by: Synthetic Composer.</p>'
+            '<p>Arranged by Synthetic Arranger</p><p></p><p>Verse 1</p><p>First line</p>'
+            '<p>Second line</p><p></p><p>Unknown terminal text</p>'
+        ))
+        self.assertEqual(output, "1 EXAMPLE\n\nVerse 1\nFirst line\nSecond line\n\nUnknown terminal text\n\n")
+
+    def test_credit_like_interior_and_unlabelled_boundary_text_preserved(self):
+        output = self.refresh_html("Example", (
+            '<p>Words and music fill the room<br>Verse 1<br>First line<br>'
+            'Arranged by synthetic author<br>Second line<br>'
+            'Unknown footer arranged by synthetic author<br>Last line</p>'
+        ))
+        for fragment in ("Words and music fill the room", "Arranged by synthetic author",
+                         "Unknown footer arranged by synthetic author"):
+            self.assertIn(fragment, output)
+        output = self.refresh_html("Example", (
+            '<p>Verse 1<br>First line<br>Second line<br>'
+            '(c) 2026 Example Publisher<br>Unknown trailing text</p>'
+        ))
+        self.assertIn("(c) 2026 Example Publisher", output)
+        self.assertIn("Unknown trailing text", output)
+
+    def test_display_only_credit_cleanup_keeps_distinct_record_ids(self):
+        pages = {
+            START_URL: listing(["/one", "/two"]),
+            BASE_URL + "/one": document("Example A", "Synthetic first\nSynthetic second\n(c) 2026 A"),
+            BASE_URL + "/two": document("Example B", "Synthetic first\nSynthetic second\n(c) 2026 B"),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "catalog.txt"
+            self.assertEqual(refresh_catalog(target, fixture_fetch(pages), identity), 2)
+            self.assertEqual(target.read_text(), "1 EXAMPLE A\n\nSynthetic first\nSynthetic second\n\n"
+                                                "2 EXAMPLE B\n\nSynthetic first\nSynthetic second\n\n")
+
+    def test_official_links_follow_deduplicated_ids_and_pair_rollback(self):
+        def pages():
+            return {
+                START_URL: listing(["/a", "/b", "/c"]),
+                BASE_URL + "/a": document("Example A", "Synthetic first\nSynthetic second"),
+                BASE_URL + "/b": document("Example B", "Synthetic first\nSynthetic second"),
+                BASE_URL + "/c": document("Example C", "Synthetic third\nSynthetic fourth"),
+            }
+        with tempfile.TemporaryDirectory() as directory:
+            book = Path(directory) / "G.txt"
+            media = Path(directory) / "g_links.txt"
+            old_book = b"1 OLD\n\nPrevious body\n\n"
+            old_media = b"1\nOfficial song page|https://example.org/old\n\n"
+            book.write_bytes(old_book)
+            media.write_bytes(old_media)
+            import os
+            replace = os.replace
+            def fail_second(source, destination):
+                if Path(destination) == media and Path(source).name == "candidate":
+                    raise OSError("second replace failed")
+                return replace(source, destination)
+            with patch("scraper_common.os.replace", side_effect=fail_second):
+                with self.assertRaisesRegex(OSError, "second replace"):
+                    refresh_catalog(book, fixture_fetch(pages()), identity, media)
+            self.assertEqual(book.read_bytes(), old_book)
+            self.assertEqual(media.read_bytes(), old_media)
+            count = refresh_catalog(book, fixture_fetch(pages()), identity, media)
+            self.assertEqual(count, 2)
+            self.assertEqual(media.read_text(), (
+                f"1\nOfficial song page|{BASE_URL}/a\n\n"
+                f"2\nOfficial song page|{BASE_URL}/c\n\n"
+            ))
+            self.assertIn("2 EXAMPLE C", book.read_text())
+
+    def test_only_metadata_remains_fails_before_publication(self):
+        pages = {
+            START_URL: listing(["/one"]),
+            BASE_URL + "/one": document("Example", "Words and Music by Example Author\n(c) 2026 Publisher"),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "catalog.txt"
+            old = b"1 PREVIOUS\n\nold test body\n\n"
+            target.write_bytes(old)
+            with self.assertRaisesRegex(RuntimeError, "No lyrics remain"):
+                refresh_catalog(target, fixture_fetch(pages), identity)
+            self.assertEqual(target.read_bytes(), old)
+
     def test_later_error_preserves_existing_bytes(self):
         old = b"1 PREVIOUS\n\nold test body\n\n"
         for second in (document(None, "body"), document("Example B", None)):
@@ -230,6 +329,19 @@ class GettyScraperSafetyTests(unittest.TestCase):
             publish_catalog(target, records)
             self.assertEqual(target.read_text(), "".join(records))
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+
+    def test_default_and_explicit_default_path_publish_pair_but_alternate_is_book_only(self):
+        dependencies = {
+            "requests": SimpleNamespace(get=Mock()),
+            "bs4": SimpleNamespace(BeautifulSoup=Mock()),
+            "unidecode": SimpleNamespace(unidecode=identity),
+        }
+        with patch.dict(sys.modules, dependencies), patch("getty_scraper.refresh_catalog", return_value=1) as refresh:
+            for args in ([], ["--output", str(Path("./books/G.txt").resolve())]):
+                self.assertEqual(main(args), 0)
+                self.assertEqual(refresh.call_args.kwargs["media_path"], Path("./media/g_links.txt"))
+            self.assertEqual(main(["--output", "./preview.txt"]), 0)
+            self.assertIsNone(refresh.call_args.kwargs["media_path"])
 
     def test_command_entrypoint_preserves_file_on_http_429(self):
         with tempfile.TemporaryDirectory() as temp:

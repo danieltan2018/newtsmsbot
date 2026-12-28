@@ -1,4 +1,4 @@
-"""Refresh a local Getty catalog, preserving the previous file on failure."""
+"""Refresh Getty lyrics and official song pages with guarded publication."""
 
 import argparse
 import os
@@ -7,6 +7,8 @@ import re
 import stat
 import tempfile
 from urllib.parse import urljoin, urlsplit
+
+from scraper_common import official_page_record, publish_outputs
 
 
 BASE_URL = "https://gettymusic.store"
@@ -71,31 +73,35 @@ def normalized_text(text):
     return " ".join(text.split()).casefold()
 
 
+def leading_bold_heading(lyrics_box, paragraphs):
+    if not paragraphs:
+        return None
+    first = paragraphs[0]
+    strong = first.find("strong", recursive=False)
+    first_text = next((node for node in lyrics_box.strings if node.strip()), None)
+    if (
+        strong is not None
+        and len(first.find_all(recursive=False)) == 1
+        and first.find("br") is None
+        and first_text is not None
+        and any(parent is first for parent in first_text.parents)
+        and normalized_text(strong.get_text()) == normalized_text(first.get_text())
+        and any(
+            SECTION_LABEL.fullmatch(line.strip())
+            for paragraph in paragraphs[1:]
+            for line in paragraph.get_text(separator="\n").splitlines()
+        )
+    ):
+        return first
+    return None
+
+
 def render_lyrics(lyrics_box, original_title, transliterate):
     paragraphs = lyrics_box.find_all("p")
-    if paragraphs:
-        # Only discard a leading standalone bold paragraph that is exactly
-        # the actual product title; variant prefixes and other bold text
-        # remain intact.
-        first = paragraphs[0]
-        strong = first.find("strong", recursive=False)
-        first_text = next((node for node in lyrics_box.strings if node.strip()), None)
-        if (
-            strong is not None
-            and len(first.find_all(recursive=False)) == 1
-            and first.find("br") is None
-            and first_text is not None
-            and any(parent is first for parent in first_text.parents)
-            and normalized_text(strong.get_text()) == normalized_text(first.get_text())
-            and normalized_text(first.get_text()) == normalized_text(original_title)
-            and any(
-                SECTION_LABEL.fullmatch(line.strip())
-                for paragraph in paragraphs[1:]
-                for line in paragraph.get_text(separator="\n").splitlines()
-            )
-        ):
-            first.decompose()
-            paragraphs = lyrics_box.find_all("p")
+    first = leading_bold_heading(lyrics_box, paragraphs)
+    if first is not None and normalized_text(first.get_text()) == normalized_text(original_title):
+        first.decompose()
+        paragraphs = lyrics_box.find_all("p")
 
     # Some rich-text pages encode one line per paragraph and explicit empty
     # paragraphs between labelled sections. Only apply line mode to that
@@ -132,10 +138,38 @@ def render_lyrics(lyrics_box, original_title, transliterate):
     return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", lyrics)
 
 
+# Only unambiguous, anchored attribution lines at the record boundary
+# are excluded from the displayed catalog body. Interior or unlabelled
+# text is left intact.
+CREDIT_LINE = re.compile(
+    r"(?:words\s+(?:and|&)\s+music(?:\s+by\s+|\s*:\s*)\S.*"
+    r"|arranged\s+by\s+\S.*"
+    r"|(?:pd\s+)?words\s+by\s*:\s*\S.*?,\s*(?:pd\s+)?music\s+by\s*:\s*\S.*"
+    r"|(?:\(c\)|©)\s*\d{4}\b.*"
+    r"|(?:words|music)\s*:\s+.*(?:\(c\)|©)\s*\d{4}\b.*)",
+    re.IGNORECASE,
+)
+
+
+def strip_boundary_credits(lyrics):
+    lines = lyrics.split("\n")
+    start, end = 0, len(lines)
+    while start < end and (
+        not lines[start].strip() or CREDIT_LINE.fullmatch(lines[start].strip())
+    ):
+        start += 1
+    while end > start and (
+        not lines[end - 1].strip() or CREDIT_LINE.fullmatch(lines[end - 1].strip())
+    ):
+        end -= 1
+    return "\n".join(lines[start:end])
+
+
 def build_records(fetch_page, transliterate):
     song_links = collect_song_links(fetch_page)
     seen_bodies = set()
     records = []
+    links = []
     for url in song_links:
         soup = fetch_page(url)
         title_box = soup.find("h1", {"class": "product-title"})
@@ -162,6 +196,16 @@ def build_records(fetch_page, transliterate):
         if lyrics_box is None:
             raise RuntimeError(f"Missing content container at {url}")
 
+        # A Piano Sketches product can repeat its base title as a standalone
+        # heading. Recognize only this explicit suffix and preserve the old
+        # deduplication key before removing it from displayed lyrics.
+        leading = leading_bold_heading(lyrics_box, lyrics_box.find_all("p"))
+        variant_heading = (
+            transliterate(leading.get_text()).strip()
+            if leading is not None and normalized_text(original_title)
+            == normalized_text(leading.get_text()) + " piano sketches"
+            else None
+        )
         lyrics = render_lyrics(lyrics_box, original_title, transliterate)
         if "\n" not in lyrics:
             print(f"===== Skipping empty lyrics for {title} =====")
@@ -170,8 +214,17 @@ def build_records(fetch_page, transliterate):
             print(f"===== Skipping duplicate for {title} =====")
             continue
         seen_bodies.add(lyrics)
-        records.append(f"{len(records) + 1} {title}\n\n{lyrics}\n\n")
-    return records
+        # Keep the original deduplication key so display-only cleanup cannot
+        # collapse distinct records that differed only in attribution.
+        if variant_heading and normalized_text(lyrics.partition("\n")[0]) == normalized_text(variant_heading):
+            lyrics = lyrics.partition("\n")[2]
+        lyrics = strip_boundary_credits(lyrics)
+        if not lyrics.strip():
+            raise RuntimeError(f"No lyrics remain after removing boundary credits at {url}")
+        number = len(records) + 1
+        records.append(f"{number} {title}\n\n{lyrics}\n\n")
+        links.append(official_page_record(number, url))
+    return records, links
 
 
 def existing_record_count(text):
@@ -222,9 +275,12 @@ def publish_catalog(destination, records):
             temporary.unlink(missing_ok=True)
 
 
-def refresh_catalog(destination, fetch_page, transliterate):
-    records = build_records(fetch_page, transliterate)
-    publish_catalog(destination, records)
+def refresh_catalog(destination, fetch_page, transliterate, media_path=None):
+    records, links = build_records(fetch_page, transliterate)
+    if media_path is None:
+        publish_catalog(destination, records)
+    else:
+        publish_outputs(destination, media_path, "".join(records), "".join(links), len(records), "G")
     return len(records)
 
 
@@ -232,7 +288,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output", type=Path, default=Path("./books/G.txt"),
-        help="Write to a different local path for review (default: ./books/G.txt)",
+        help="Write a book-only preview to a different local path (default refresh also writes media/g_links.txt)",
     )
     args = parser.parse_args(argv)
     # These are existing scraper dependencies. Import only when running
@@ -246,9 +302,10 @@ def main(argv=None):
             args.output,
             lambda url: fetch_document(url, requests.get, BeautifulSoup),
             unidecode,
+            media_path=Path("./media/g_links.txt") if args.output.resolve() == Path("./books/G.txt").resolve() else None,
         )
     except (OSError, RuntimeError, ValueError) as exc:
-        parser.exit(1, f"ERROR: {exc}. Existing output was not replaced.\n")
+        parser.exit(1, f"ERROR: {exc}\n")
     print(f"Wrote {count} records to {args.output}")
     return 0
 

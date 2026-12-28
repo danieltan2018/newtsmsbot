@@ -101,11 +101,30 @@ def test_existing_callback_log_payloads(release, monkeypatch, action):
     assert [row for row in logs if row[0] == "CALLBACK"] == [("CALLBACK", action, arg)]
 
 
-def test_song_callback_is_logged_only_after_all_links_succeed(release):
+@pytest.fixture
+def official_song_callback(monkeypatch):
+    song = "CA 1"
+    monkeypatch.setitem(lf.SONGS, song, "CA 1 SYNTHETIC\n\nSynthetic body")
+    monkeypatch.setitem(lf.TITLES, song, "SYNTHETIC")
+    monkeypatch.setitem(lf.SONG_PAGES, song, "https://cityalight.com/song/example/")
+    return song
+
+
+def test_song_callback_with_official_page_is_logged_after_one_successful_send(release, official_song_callback):
     update, ctx, logs = release
-    update.callback_query.data = "SONG CA 1"
-    update.effective_chat.send_message.side_effect = [None, RuntimeError("link send failed")]
-    with pytest.raises(RuntimeError, match="link send failed"):
+    update.callback_query.data = f"SONG {official_song_callback}"
+    asyncio.run(lf.answer_callback(update, ctx))
+    update.effective_chat.send_message.assert_awaited_once()
+    markup = update.effective_chat.send_message.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[-1][0].url == "https://cityalight.com/song/example/"
+    assert logs == [("CALLBACK", "SONG", official_song_callback)]
+
+
+def test_song_callback_send_failure_does_not_log_success(release, official_song_callback):
+    update, ctx, logs = release
+    update.callback_query.data = f"SONG {official_song_callback}"
+    update.effective_chat.send_message.side_effect = RuntimeError("song send failed")
+    with pytest.raises(RuntimeError, match="song send failed"):
         asyncio.run(lf.answer_callback(update, ctx))
     assert not any(e == "CALLBACK" for e, _, _ in logs)
 

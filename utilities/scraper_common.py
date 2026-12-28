@@ -7,6 +7,13 @@ import stat
 import tempfile
 
 
+OFFICIAL_PAGE_LABEL = "Official song page"
+
+
+def official_page_record(number, url):
+    return f"{number}\n{OFFICIAL_PAGE_LABEL}|{url}\n\n"
+
+
 def book_records(text):
     """Read headers at the same paragraph boundaries as cacheloader."""
     records = []

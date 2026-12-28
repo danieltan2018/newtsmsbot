@@ -4,7 +4,7 @@ import re
 import sys
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
-from scraper_common import TITLE_BREAK_TAGS, publish_outputs, stanza_text
+from scraper_common import TITLE_BREAK_TAGS, official_page_record, publish_outputs, stanza_text
 
 
 BASE_URL = "https://cityalight.com"
@@ -159,6 +159,11 @@ def select_lyrics(soup, url):
     inner = body.select_one(".et_pb_text_inner")
     if inner is None:
         raise RuntimeError(f"Missing {label} text container at {url}")
+    # Some legacy markup uses an empty Slack line-break span instead of
+    # a BR. Preserve that explicit boundary without guessing at headings.
+    for marker in inner.select("span.c-mrkdwn__br"):
+        if not marker.contents:
+            marker.replace_with(soup.new_tag("br"))
     paragraphs = inner.find_all("p")
     paragraph_nodes = {id(node) for paragraph in paragraphs for node in paragraph.descendants}
     mixed = (
@@ -219,14 +224,7 @@ def build_catalog(fetch_page, transliterate):
         print(title)
         books.append(f"{number} {title}\n\n{lyrics}\n\n")
 
-        album = soup.find("div", class_="album")
-        if album is None:
-            raise RuntimeError(f"Missing resources box at {url}")
-        rows = [number]
-        for link in album.find_all("a", href=True):
-            if link.text and link["href"] != "#":
-                rows.append(transliterate(link.text) + "|" + link["href"])
-        links.append("\n".join(rows) + "\n\n")
+        links.append(official_page_record(number, url))
     return "".join(books), "".join(links), len(books)
 
 

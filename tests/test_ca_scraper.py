@@ -82,7 +82,7 @@ class CityAlightScraperTests(unittest.TestCase):
         })
         self.assertEqual(count, 1)
         self.assertEqual(book, "1 EXAMPLE (MANDARIN)\n\nVerse 1\n简体甲\n简体乙\n\n")
-        self.assertEqual(media, "1\nResource|https://example.org/resource\n\n")
+        self.assertEqual(media, f"1\nOfficial song page|{url}\n\n")
 
     def test_actual_script_preserved_without_mandarin_title_marker(self):
         url = BASE_URL + "/song/example/"
@@ -112,6 +112,20 @@ class CityAlightScraperTests(unittest.TestCase):
         })
         self.assertEqual(book, "1 EXAMPLE (EDITION)\n\nVerse 1\nOne phrase\nSecond line"
                                "\n\nThird line\nFourth line\n\n")
+
+    def test_explicit_legacy_break_span_and_nested_inline_heading(self):
+        url = BASE_URL + "/song/example/"
+        _, book, _ = self.run_refresh({
+            START_URL: album_listing("/song/example/"),
+            url: song_page("Example", column(
+                "Lyrics", '<p><span><strong>Verse</strong> 1</span><br>'
+                'Previous line<span class="c-mrkdwn__br"></span><span>Chorus</span><br>'
+                'Next line<span class="c-mrkdwn__br"> retained</span><br>'
+                '<span>Inline</span> text</p>'
+            )),
+        })
+        self.assertEqual(book, "1 EXAMPLE\n\nVerse 1\nPrevious line\nChorus"
+                               "\nNext line retained\nInline text\n\n")
 
     def test_missing_ambiguous_or_misplaced_heading_does_not_publish(self):
         url = BASE_URL + "/song/example/"
@@ -150,7 +164,7 @@ class CityAlightScraperTests(unittest.TestCase):
                                "Wrapper text\n\nNested block\nNext line\n\n"
                                "After block\n\nTrailing text\n\n")
         self.assertIn("Rendering mixed lyrics text and blocks", diagnostics.getvalue())
-        self.assertEqual(media, "1\nResource|https://example.org/resource\n\n")
+        self.assertEqual(media, f"1\nOfficial song page|{url}\n\n")
 
     def test_nested_paragraphs_preserve_text_once_in_document_order(self):
         url = BASE_URL + "/song/example/"
@@ -193,7 +207,7 @@ class CityAlightScraperTests(unittest.TestCase):
             BASE_URL + "/song/b/": song_page("Example B", column("Lyrics", "<p>Line C<br>Line D</p>")),
         })
         self.assertEqual(count, 2)
-        self.assertEqual(media.count("Resource|"), 2)
+        self.assertEqual(media.count("Official song page|"), 2)
 
     def test_shrinking_output_and_second_replace_failure_preserve_both_files(self):
         import os
