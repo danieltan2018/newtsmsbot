@@ -1,8 +1,6 @@
 """Synthetic offline tests for the scraper's fail-safe publication path."""
-from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from email.utils import format_datetime
-import io
 from pathlib import Path
 import stat
 import sys
@@ -15,10 +13,9 @@ from bs4 import BeautifulSoup
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utilities"))
 from getty_scraper import (
-    BASE_URL, BrowserFetcher, HEADERS, IMPERSONATE, MAX_429_RETRIES,
-    MAX_RETRY_AFTER, RotatingSession, START_URL, TIMEOUT, collect_song_links,
-    fetch_document, http_error_message, main, publish_catalog,
-    refresh_catalog, request_headers, retry_after_delay,
+    BASE_URL, PacedFetcher, MAX_429_RETRIES, MAX_RETRY_AFTER,
+    REQUEST_DELAY_SECONDS, START_URL, TIMEOUT, collect_song_links,
+    http_error_message, main, publish_catalog, refresh_catalog, retry_after_delay,
 )
 
 
@@ -68,7 +65,7 @@ class GettyScraperSafetyTests(unittest.TestCase):
         get = Mock(return_value=SimpleNamespace(status_code=429, content=b"unavailable"))
         parse = Mock()
         with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
-            fetch_document(START_URL, get, parse)
+            PacedFetcher(get, parse, sleep=lambda _: None)(START_URL)
         parse.assert_not_called()
         self.assertEqual(get.call_args.kwargs["timeout"], TIMEOUT)
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
@@ -77,7 +74,7 @@ class GettyScraperSafetyTests(unittest.TestCase):
         get = Mock(return_value=SimpleNamespace(status_code=302, content=b"redirect"))
         parse = Mock()
         with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
-            fetch_document(START_URL, get, parse)
+            PacedFetcher(get, parse, sleep=lambda _: None)(START_URL)
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
         parse.assert_not_called()
 
@@ -336,218 +333,104 @@ class GettyScraperSafetyTests(unittest.TestCase):
             self.assertEqual(target.read_text(), "".join(records))
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
 
-    def test_browser_headers_and_referer_progression_across_pages_and_songs(self):
-        page_two = BASE_URL + "/collections/all-songs?page=2"
-        song_a = BASE_URL + "/products/a"
-        song_b = BASE_URL + "/products/b"
-        pages = {
-            START_URL: listing(["/products/a"], "?page=2"),
-            page_two: listing(["/products/b"]),
-            song_a: document("Example A", "First line\nSecond line"),
-            song_b: document("Example B", "Third line\nFourth line"),
-        }
-        seen = []
-
-        def fake_get(url, headers, timeout, allow_redirects):
-            seen.append((url, dict(headers)))
-            self.assertEqual(timeout, TIMEOUT)
-            self.assertFalse(allow_redirects)
-            return SimpleNamespace(status_code=200, content=url.encode("utf-8"))
-
+    def test_one_fetcher_paces_sequential_requests_without_custom_headers(self):
+        responses = [SimpleNamespace(status_code=200, content=b"first"),
+                     SimpleNamespace(status_code=200, content=b"second")]
+        get = Mock(side_effect=responses)
+        parse = Mock(side_effect=["first", "second"])
         sleeps = []
-        fetcher = BrowserFetcher(
-            fake_get,
-            lambda content, parser: pages[content.decode("utf-8")],
-            sleep=sleeps.append,
-            uniform=lambda low, high: 1.25,
-        )
-        with tempfile.TemporaryDirectory() as temp:
-            target = Path(temp) / "catalog.txt"
-            self.assertEqual(refresh_catalog(target, fetcher, identity), 2)
+        fetcher = PacedFetcher(get, parse, sleep=sleeps.append)
+        self.assertEqual(fetcher(START_URL), "first")
+        self.assertEqual(fetcher(BASE_URL + "/products/example"), "second")
+        self.assertEqual(sleeps, [REQUEST_DELAY_SECONDS])
+        for call in get.call_args_list:
+            self.assertEqual(call.kwargs, {"timeout": TIMEOUT, "allow_redirects": False})
 
-        self.assertEqual([url for url, _ in seen], [START_URL, page_two, song_a, song_b])
-        self.assertNotIn("Accept-Encoding", HEADERS)
-        self.assertNotIn("Upgrade-Insecure-Requests", HEADERS)
-        for key in HEADERS:
-            lowered = key.lower()
-            self.assertFalse(lowered.startswith("sec-ch-ua"), key)
-            self.assertFalse(lowered.startswith("sec-fetch-"), key)
-        first_headers = seen[0][1]
-        self.assertNotIn("Referer", first_headers)
-        for key in ("User-Agent", "Accept", "Accept-Language"):
-            self.assertEqual(first_headers[key], HEADERS[key])
+    def test_retry_after_numeric_date_and_conservative_fallback(self):
+        fixed_now = 1_700_000_000
+        def response(header):
+            return SimpleNamespace(headers={"Retry-After": header})
+        self.assertEqual(retry_after_delay(response("15"), 0, lambda: fixed_now), 15)
+        self.assertEqual(retry_after_delay(response("125.5"), 0, lambda: fixed_now), 125.5)
+        future = format_datetime(datetime.fromtimestamp(fixed_now + 35, tz=timezone.utc), usegmt=True)
+        past = format_datetime(datetime.fromtimestamp(fixed_now - 35, tz=timezone.utc), usegmt=True)
+        self.assertEqual(retry_after_delay(response(future), 0, lambda: fixed_now), 35)
+        self.assertEqual(retry_after_delay(response(past), 0, lambda: fixed_now), 0)
+        for header in ("", "invalid", "-2"):
+            self.assertEqual(retry_after_delay(response(header), 0, lambda: fixed_now), 30)
+            self.assertEqual(retry_after_delay(response(header), 1, lambda: fixed_now), 60)
 
-        self.assertEqual(seen[1][1]["Referer"], START_URL)
-        self.assertEqual(seen[2][1]["Referer"], START_URL)
-        self.assertEqual(seen[3][1]["Referer"], page_two)
-        # No sleep before the first request; one paced delay before each subsequent request.
-        self.assertEqual(sleeps, [1.25, 1.25, 1.25])
-
-    def test_cross_origin_referer_is_not_sent(self):
-        for ref in ("https://example.org/other", "http://gettymusic.store/collections/all-songs"):
-            with self.subTest(ref=ref):
-                headers = request_headers(ref)
-                self.assertNotIn("Referer", headers)
-
-    def test_retry_after_delay_numeric_date_clamp_and_fallback(self):
-        fixed_now = 1_700_000_000.0
-        resp = lambda value: SimpleNamespace(headers={"retry-after": value})
-        self.assertEqual(retry_after_delay(resp("5"), 0, lambda a, b: 0.5, now=lambda: fixed_now), 5.0)
-        self.assertEqual(retry_after_delay(resp("999"), 0, lambda a, b: 0.5, now=lambda: fixed_now), MAX_RETRY_AFTER)
-        future_date = format_datetime(datetime.fromtimestamp(fixed_now + 12, tz=timezone.utc), usegmt=True)
-        self.assertAlmostEqual(
-            retry_after_delay(resp(future_date), 0, lambda a, b: 0.5, now=lambda: fixed_now),
-            12.0,
-            places=2,
-        )
-        past_date = format_datetime(datetime.fromtimestamp(fixed_now - 30, tz=timezone.utc), usegmt=True)
-        self.assertEqual(retry_after_delay(resp(past_date), 0, lambda a, b: 0.5, now=lambda: fixed_now), 0.0)
-        for bad in ("-1", "nan", "inf", "not-a-date", ""):
-            with self.subTest(bad=bad):
-                self.assertEqual(retry_after_delay(resp(bad), 0, lambda a, b: 0.5, now=lambda: fixed_now), 2.5)
-                self.assertEqual(retry_after_delay(resp(bad), 1, lambda a, b: 0.5, now=lambda: fixed_now), 4.5)
-
-    def test_browser_fetcher_retries_429_with_retry_after_and_succeeds(self):
-        responses = iter([
-            SimpleNamespace(status_code=429, headers={"Retry-After": "5"}, content=b"slow down"),
-            SimpleNamespace(status_code=200, headers={}, content=b"ok"),
+    def test_429_retries_honor_entire_retry_after_and_minimum_pacing(self):
+        get = Mock(side_effect=[
+            SimpleNamespace(status_code=429, headers={"Retry-After": "35"}, content=b"throttled"),
+            SimpleNamespace(status_code=429, headers={"Retry-After": "0"}, content=b"throttled"),
+            SimpleNamespace(status_code=200, content=b"success"),
         ])
-        get = Mock(side_effect=lambda *args, **kwargs: next(responses))
         parse = Mock(return_value="parsed")
         sleeps = []
-        fetcher = BrowserFetcher(get, parse, sleep=sleeps.append, uniform=lambda a, b: 0.5)
-        stderr = io.StringIO()
-        with redirect_stderr(stderr):
-            self.assertEqual(fetcher(START_URL), "parsed")
-        self.assertEqual(get.call_count, 2)
-        self.assertEqual(sleeps, [5.0])
-        self.assertIn("HTTP 429", stderr.getvalue())
-        self.assertIn("5.0s", stderr.getvalue())
-        self.assertIn("1/3", stderr.getvalue())
-        parse.assert_called_once_with(b"ok", "html.parser")
+        fetcher = PacedFetcher(get, parse, sleep=sleeps.append)
+        self.assertEqual(fetcher(START_URL), "parsed")
+        self.assertEqual(sleeps, [35, REQUEST_DELAY_SECONDS])
+        parse.assert_called_once_with(b"success", "html.parser")
 
-    def test_browser_fetcher_exhausts_429_retries_with_backoff_and_skips_parse(self):
-        get = Mock(return_value=SimpleNamespace(status_code=429, headers={}, content=b"limit"))
-        parse = Mock()
-        sleeps = []
-        fetcher = BrowserFetcher(get, parse, sleep=sleeps.append, uniform=lambda a, b: 0.5, max_retries=2)
-        with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
-            fetcher(START_URL)
-        self.assertEqual(get.call_count, 3)
-        self.assertEqual(sleeps, [2.5, 4.5])
-        parse.assert_not_called()
-
-    def test_browser_fetcher_does_not_retry_non_429_errors(self):
-        for status in (302, 403, 500):
-            with self.subTest(status=status):
-                get = Mock(return_value=SimpleNamespace(status_code=status, headers={}, content=b"err"))
+    def test_retry_after_beyond_patience_aborts_without_shortening(self):
+        fixed_now = 1_700_000_000
+        future = format_datetime(datetime.fromtimestamp(fixed_now + MAX_RETRY_AFTER + 1, tz=timezone.utc), usegmt=True)
+        for header in (str(MAX_RETRY_AFTER + 1), "99999", future):
+            with self.subTest(header=header):
+                get = Mock(return_value=SimpleNamespace(status_code=429, headers={"Retry-After": header}, content=b"throttled"))
                 parse = Mock()
                 sleeps = []
-                fetcher = BrowserFetcher(get, parse, sleep=sleeps.append)
-                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
-                    fetcher(START_URL)
-                self.assertEqual(get.call_count, 1)
-                self.assertEqual(sleeps, [])
+                with self.assertRaisesRegex(RuntimeError, "Retry-After exceeds"):
+                    PacedFetcher(get, parse, sleep=sleeps.append, now=lambda: fixed_now)(START_URL)
+                get.assert_called_once()
                 parse.assert_not_called()
+                self.assertEqual(sleeps, [])
 
-    def test_impersonated_browser_fetcher_sends_only_same_origin_referer(self):
-        seen = []
-
-        def fake_get(url, headers, timeout, allow_redirects):
-            seen.append((url, dict(headers)))
-            return SimpleNamespace(status_code=200, headers={}, content=b"ok")
-
-        fetcher = BrowserFetcher(
-            fake_get,
-            lambda content, parser: "parsed",
-            sleep=lambda _: None,
-            base_headers={},
-        )
-        self.assertEqual(fetcher(START_URL), "parsed")
-        self.assertEqual(fetcher(BASE_URL + "/products/a", referer=START_URL), "parsed")
-        self.assertEqual(seen, [
-            (START_URL, {}),
-            (BASE_URL + "/products/a", {"Referer": START_URL}),
-        ])
-
-    def test_rotating_session_rotates_and_closes_after_max_requests(self):
-        events = []
-        created = []
-
-        def factory():
-            idx = len(created) + 1
-            session = Mock()
-            session.get.side_effect = lambda url, **kwargs: (idx, url)
-            cm = MagicMock()
-            cm.__enter__.side_effect = lambda: (events.append(f"enter-{idx}"), session)[1]
-            cm.__exit__.side_effect = lambda *args: (events.append(f"exit-{idx}"), False)[1]
-            created.append((cm, session))
-            return cm, {}
-
+    def test_429_exhaustion_stops_after_bounded_conservative_backoff(self):
+        get = Mock(return_value=SimpleNamespace(status_code=429, headers={}, content=b"throttled"))
+        parse = Mock()
         sleeps = []
-        stderr = io.StringIO()
-        with redirect_stderr(stderr):
-            with RotatingSession(
-                factory,
-                max_requests=2,
-                rotation_delay_range=(5.0, 5.0),
-                sleep=sleeps.append,
-                uniform=lambda low, high: low,
-            ) as rotating:
-                results = [rotating.get(f"https://example.org/{i}") for i in range(5)]
+        with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+            PacedFetcher(get, parse, sleep=sleeps.append)(START_URL)
+        self.assertEqual(get.call_count, MAX_429_RETRIES + 1)
+        self.assertEqual(sleeps, [30, 60])
+        parse.assert_not_called()
 
-        self.assertEqual(results, [
-            (1, "https://example.org/0"),
-            (1, "https://example.org/1"),
-            (2, "https://example.org/2"),
-            (2, "https://example.org/3"),
-            (3, "https://example.org/4"),
-        ])
-        self.assertEqual(events, ["enter-1", "exit-1", "enter-2", "exit-2", "enter-3", "exit-3"])
-        self.assertEqual(sleeps, [5.0, 5.0])
-        self.assertEqual(stderr.getvalue().count("Rotating session after 2 requests (pausing 5.0s)"), 2)
+    def test_other_http_errors_never_retry_or_parse(self):
+        for status in (400, 403, 404, 500, 503):
+            with self.subTest(status=status):
+                get = Mock(return_value=SimpleNamespace(status_code=status, content=b"unavailable"))
+                parse = Mock()
+                sleeps = []
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                    PacedFetcher(get, parse, sleep=sleeps.append)(START_URL)
+                get.assert_called_once()
+                parse.assert_not_called()
+                self.assertEqual(sleeps, [])
 
-    def test_browser_fetcher_caches_song_pages_only_and_skips_sleep_on_hit(self):
-        song_url = BASE_URL + "/products/a"
-
-        def make_page(url):
-            if url == START_URL:
-                return listing(["/products/a"])
-            return document("Example A", "First line\nSecond line")
-
-        fetched = []
-
-        def fake_get(url, headers, timeout, allow_redirects):
-            fetched.append(url)
-            return SimpleNamespace(status_code=200, headers={}, content=url.encode("utf-8"))
-
-        with tempfile.TemporaryDirectory() as temp:
-            cache_dir = Path(temp) / "cache"
-            target = Path(temp) / "catalog.txt"
-            sleeps_first = []
-            first = BrowserFetcher(
-                fake_get,
-                lambda content, parser: make_page(content.decode("utf-8")),
-                sleep=sleeps_first.append,
-                uniform=lambda a, b: 1.0,
-                cache_dir=cache_dir,
-            )
-            self.assertEqual(refresh_catalog(target, first, identity), 1)
-            self.assertEqual(fetched, [START_URL, song_url])
-            self.assertEqual(sleeps_first, [1.0])
-
-            sleeps_second = []
-            second = BrowserFetcher(
-                fake_get,
-                lambda content, parser: make_page(content.decode("utf-8")),
-                sleep=sleeps_second.append,
-                uniform=lambda a, b: 1.0,
-                cache_dir=cache_dir,
-            )
-            self.assertEqual(refresh_catalog(target, second, identity), 1)
-            # Listing page is fetched fresh on run 2; song page is served from cache with no sleep.
-            self.assertEqual(fetched, [START_URL, song_url, START_URL])
-            self.assertEqual(sleeps_second, [])
+    def test_rate_limit_or_block_on_detail_preserves_both_existing_outputs(self):
+        for status, headers in ((429, {"Retry-After": "120"}), (403, {"CF-Mitigated": "challenge"})):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temp:
+                book = Path(temp) / "G.txt"
+                media = Path(temp) / "g_links.txt"
+                old_book = b"1 OLD\n\nSynthetic existing body\n\n"
+                old_media = b"1\nOfficial Song Page|https://gettymusic.store/products/old\n\n"
+                book.write_bytes(old_book)
+                media.write_bytes(old_media)
+                get = Mock(side_effect=[
+                    SimpleNamespace(status_code=200, content=b"listing"),
+                    SimpleNamespace(status_code=status, headers=headers, content=b"unavailable"),
+                ])
+                parse = Mock(return_value=listing(["/products/example"]))
+                sleeps = []
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                    refresh_catalog(book, PacedFetcher(get, parse, sleep=sleeps.append), identity, media)
+                self.assertEqual(get.call_count, 2)
+                self.assertEqual(sleeps, [REQUEST_DELAY_SECONDS])
+                self.assertEqual(parse.call_count, 1)
+                self.assertEqual(book.read_bytes(), old_book)
+                self.assertEqual(media.read_bytes(), old_media)
 
     def test_403_error_includes_diagnostic_headers_without_retrying(self):
         response = SimpleNamespace(
@@ -557,7 +440,7 @@ class GettyScraperSafetyTests(unittest.TestCase):
         )
         get = Mock(return_value=response)
         parse = Mock()
-        fetcher = BrowserFetcher(get, parse, sleep=lambda _: None)
+        fetcher = PacedFetcher(get, parse, sleep=lambda _: None)
         with self.assertRaisesRegex(RuntimeError, r"HTTP 403.*server=cloudflare.*cf-mitigated=challenge") as caught:
             fetcher(START_URL)
         self.assertNotIn("X-Other", str(caught.exception))
@@ -565,39 +448,12 @@ class GettyScraperSafetyTests(unittest.TestCase):
         parse.assert_not_called()
         self.assertIn("server=cloudflare", http_error_message(response, START_URL))
 
-    def test_main_prefers_curl_cffi_impersonated_session_without_overriding_headers(self):
-        session = Mock()
-        session_cm = MagicMock()
-        session_cm.__enter__.return_value = session
-        session_cm.__exit__.return_value = False
-        mock_session_cls = Mock(return_value=session_cm)
-        curl_requests = SimpleNamespace(Session=mock_session_cls)
-        dependencies = {
-            "curl_cffi": SimpleNamespace(requests=curl_requests),
-            "curl_cffi.requests": curl_requests,
-            "bs4": SimpleNamespace(BeautifulSoup=Mock()),
-            "unidecode": SimpleNamespace(unidecode=identity),
-        }
-        with patch.dict(sys.modules, dependencies), patch("getty_scraper.refresh_catalog", return_value=1) as refresh:
-            self.assertEqual(main(["--output", "./preview.txt"]), 0)
-        mock_session_cls.assert_called_once_with(impersonate=IMPERSONATE)
-        fetcher = refresh.call_args.args[1]
-        self.assertIsInstance(fetcher, BrowserFetcher)
-        self.assertIsInstance(fetcher.request_get.__self__, RotatingSession)
-        self.assertIsNone(fetcher.request_get.__self__._session)
-        self.assertEqual(fetcher.base_headers, {})
-        self.assertIsNone(fetcher.cache_dir)
-        session_cm.__enter__.assert_called_once()
-        session_cm.__exit__.assert_called_once()
-
     def test_default_and_explicit_default_path_publish_pair_but_alternate_is_book_only(self):
         session = Mock()
         session_cm = MagicMock()
         session_cm.__enter__.return_value = session
         session_cm.__exit__.return_value = False
         dependencies = {
-            "curl_cffi": None,
-            "curl_cffi.requests": None,
             "requests": SimpleNamespace(Session=Mock(return_value=session_cm)),
             "bs4": SimpleNamespace(BeautifulSoup=Mock()),
             "unidecode": SimpleNamespace(unidecode=identity),
@@ -607,9 +463,8 @@ class GettyScraperSafetyTests(unittest.TestCase):
                 self.assertEqual(main(args), 0)
                 self.assertEqual(refresh.call_args.kwargs["media_path"], Path("./media/g_links.txt"))
                 fetcher = refresh.call_args.args[1]
-                self.assertIsInstance(fetcher, BrowserFetcher)
-                self.assertIsInstance(fetcher.request_get.__self__, RotatingSession)
-                self.assertEqual(fetcher.base_headers, HEADERS)
+                self.assertIsInstance(fetcher, PacedFetcher)
+                self.assertIs(fetcher.request_get, session.get)
             self.assertEqual(main(["--output", "./preview.txt"]), 0)
             self.assertIsNone(refresh.call_args.kwargs["media_path"])
         self.assertEqual(session_cm.__enter__.call_count, 3)
@@ -626,9 +481,7 @@ class GettyScraperSafetyTests(unittest.TestCase):
             session_cm.__enter__.return_value = session
             session_cm.__exit__.return_value = False
             dependencies = {
-                "curl_cffi": None,
-                "curl_cffi.requests": None,
-                "requests": SimpleNamespace(Session=Mock(return_value=session_cm)),
+                        "requests": SimpleNamespace(Session=Mock(return_value=session_cm)),
                 "bs4": SimpleNamespace(BeautifulSoup=Mock()),
                 "unidecode": SimpleNamespace(unidecode=identity),
             }
