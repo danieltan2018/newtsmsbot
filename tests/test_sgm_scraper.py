@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import runpy
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -44,7 +45,7 @@ def song_document(title, *, missing=None, body="synthetic first line\nsecond lin
     buy.find_all.return_value = []
     soup = Mock()
     soup.find.side_effect = [
-        None if missing == "title" else SimpleNamespace(text=title),
+        None if missing == "title" else SimpleNamespace(text=title, find=lambda *_: None),
         None if missing == "lyrics" else lyrics,
         None if missing == "resources" else resources,
         None if missing == "buy" else buy, None
@@ -57,7 +58,7 @@ def response(status, content):
 
 
 class SGMScraperFetchTests(unittest.TestCase):
-    def run_with_fixtures(self, responses, documents, *, error=None, prior_pair=None):
+    def run_with_fixtures(self, responses, documents, *, error=None, prior_pair=None, check_error=None, setup=None):
         old_song = b"1 PREVIOUS\n\nlocal test content\n\n"
         old_media = b"1\nExample resource|https://example.org\n\n"
         if prior_pair is not None:
@@ -68,8 +69,15 @@ class SGMScraperFetchTests(unittest.TestCase):
             (root / "media").mkdir()
             song_path = root / "books" / "SGM.txt"
             media_path = root / "media" / "sgm_links.txt"
-            song_path.write_bytes(old_song)
-            media_path.write_bytes(old_media)
+            if old_song is not None:
+                song_path.write_bytes(old_song)
+                song_path.chmod(0o640)
+            if old_media is not None:
+                media_path.write_bytes(old_media)
+                media_path.chmod(0o644)
+
+            if setup is not None:
+                setup(song_path, media_path)
 
             def get(url, **kwargs):
                 self.assertEqual(kwargs["timeout"], (10, 30))
@@ -100,16 +108,26 @@ class SGMScraperFetchTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
             if error is not None:
-                self.assertEqual(song_path.read_bytes(), old_song)
-                self.assertEqual(media_path.read_bytes(), old_media)
-                self.assertEqual(list(song_path.parent.iterdir()), [song_path])
-                self.assertEqual(list(media_path.parent.iterdir()), [media_path])
-            return song_path.read_text(), media_path.read_text()
+                if check_error is not None:
+                    check_error(song_path, media_path)
+                else:
+                    for path, old, mode in (
+                        (song_path, old_song, 0o640), (media_path, old_media, 0o644)
+                    ):
+                        if old is None:
+                            self.assertFalse(path.exists())
+                            self.assertEqual(list(path.parent.iterdir()), [])
+                        else:
+                            self.assertEqual(path.read_bytes(), old)
+                            self.assertEqual(path.stat().st_mode & 0o777, mode)
+                            self.assertEqual(list(path.parent.iterdir()), [path])
+            return tuple(path.read_text() if path.exists() else None for path in (song_path, media_path))
 
-    def run_with_html(self, markup, *, error=None):
+    def run_with_html(self, markup="<p>Synthetic first line</p>", *, title="Synthetic item",
+                      error=None, prior_pair=None, check_error=None, setup=None):
         listing_html = f'<h3><a href="{BASE}a/">Synthetic item</a></h3>'
         song_html = (
-            '<h1>Synthetic item</h1>'
+            "<h1>" + title + "</h1>"
             '<div class="elementor-widget-theme-post-content">' + markup + '</div>'
             '<div class="song_resources"><a href="https://example.org/resource">'
             'Resource</a></div><div class="song_listen-buy"></div>'
@@ -119,9 +137,20 @@ class SGMScraperFetchTests(unittest.TestCase):
                 BASE: response(200, listing_html.encode("utf-8")),
                 BASE + "a/": response(200, song_html.encode("utf-8")),
             },
-            None,
-            error=error,
+            None, error=error, prior_pair=prior_pair, check_error=check_error, setup=setup,
         )
+
+    def test_title_markup_rejects_explicit_line_and_block_breaks(self):
+        for title in (
+            "Example<br>Title", "Example<br />Title",
+            "Example<div>Title</div>", "<span>Example<p>Title</p></span>",
+        ):
+            with self.subTest(title=title):
+                self.run_with_html(title=title, error=(RuntimeError, "Invalid title"))
+
+    def test_inline_title_markup_keeps_existing_representation(self):
+        catalog, _ = self.run_with_html(title="Example <span><em>Title</em></span>")
+        self.assertTrue(catalog.startswith("1 EXAMPLE TITLE\n\n"))
 
     def test_explicit_html_breaks_survive_script_entrypoint(self):
         catalog, media = self.run_with_html(
@@ -340,17 +369,139 @@ class SGMScraperFetchTests(unittest.TestCase):
         self.assertEqual(media, "1\n\n")
 
     def test_second_stage_failure_preserves_both_outputs(self):
-        real_temp = tempfile.NamedTemporaryFile
+        real_temp = tempfile.mkdtemp
+
         def stage(*args, **kwargs):
-            if kwargs["prefix"].startswith(".sgm_links"):
+            if kwargs.get("prefix", "").startswith(".sgm_links"):
                 raise OSError("synthetic staging failure")
             return real_temp(*args, **kwargs)
-        with patch("tempfile.NamedTemporaryFile", side_effect=stage):
-            self.run_with_fixtures(
-                {BASE: response(200, b"listing"), BASE + "a/": response(200, b"song")},
-                {b"listing": listing([BASE + "a/"]), b"song": song_document("Sample")},
-                error=(OSError, "synthetic staging failure"),
+
+        with patch("tempfile.mkdtemp", side_effect=stage):
+            self.run_with_html(error=(OSError, "synthetic staging failure"))
+
+    def test_second_replace_failure_restores_original_bytes_and_mode(self):
+        real_replace = os.replace
+
+        def replace(source, destination):
+            if Path(destination).name == "sgm_links.txt" and Path(source).name == "candidate":
+                raise OSError("synthetic second rename failure")
+            return real_replace(source, destination)
+
+        with patch("os.replace", side_effect=replace):
+            self.run_with_html(error=(OSError, "synthetic second rename failure"))
+            # Original absence must also be restored, not a zero-byte file.
+            self.run_with_html(
+                error=(OSError, "synthetic second rename failure"),
+                prior_pair=(None, b"1\n\n"),
             )
+
+    def test_destination_sync_failure_after_rename_restores_pair(self):
+        real_fsync = os.fsync
+        real_open = os.open
+        for failed_directory in ("books", "media"):
+            with self.subTest(directory=failed_directory):
+                count = 0
+                directories = {}
+
+                def open_directory(path, *args, **kwargs):
+                    fd = real_open(path, *args, **kwargs)
+                    if not isinstance(path, int):
+                        directories[fd] = Path(path)
+                    return fd
+
+                def fsync(fd):
+                    nonlocal count
+                    if stat.S_ISDIR(os.fstat(fd).st_mode) and directories.get(fd) == Path(failed_directory):
+                        count += 1
+                        # First sync is during staging; second follows replacement.
+                        if count == 2:
+                            raise OSError("synthetic destination sync failure")
+                    return real_fsync(fd)
+
+                with patch("os.open", side_effect=open_directory), patch("os.fsync", side_effect=fsync):
+                    self.run_with_html(error=(OSError, "synthetic destination sync failure"))
+
+    def test_rollback_failure_leaves_backup_in_ignored_subdirectory(self):
+        real_replace = os.replace
+        old_song = b"1 PREVIOUS\n\nlocal test content\n\n"
+        old_media = b"1\n\n"
+
+        def replace(source, destination):
+            if Path(destination).name == "sgm_links.txt" or Path(source).name == "restore":
+                raise OSError("synthetic rename failure")
+            return real_replace(source, destination)
+
+        def check_error(song, media):
+            self.assertNotEqual(song.read_bytes(), old_song)
+            self.assertEqual(media.read_bytes(), old_media)
+            recovery, = [entry for entry in song.parent.iterdir() if entry.is_dir()]
+            self.assertEqual((recovery / "previous").read_bytes(), old_song)
+            self.assertEqual(list(media.parent.iterdir()), [media])
+
+        with patch("os.replace", side_effect=replace):
+            self.run_with_html(
+                error=(RuntimeError, "rollback failed.*recovery directory"),
+                prior_pair=(old_song, old_media), check_error=check_error,
+            )
+
+    def test_rollback_sync_failure_preserves_previous_backup(self):
+        real_fsync = os.fsync
+        real_open = os.open
+        real_replace = os.replace
+        directories = {}
+        renamed = False
+        old_song = b"1 PREVIOUS\n\nlocal test content\n\n"
+        old_media = b"1\n\n"
+
+        def open_directory(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if not isinstance(path, int):
+                directories[fd] = Path(path)
+            return fd
+
+        def replace(source, destination):
+            nonlocal renamed
+            result = real_replace(source, destination)
+            renamed = True
+            return result
+
+        def fsync(fd):
+            if renamed and stat.S_ISDIR(os.fstat(fd).st_mode) and directories.get(fd) == Path("books"):
+                raise OSError("persistent destination sync failure")
+            return real_fsync(fd)
+
+        def check_error(song, media):
+            self.assertEqual(song.read_bytes(), old_song)
+            self.assertEqual(media.read_bytes(), old_media)
+            recovery, = [entry for entry in song.parent.iterdir() if entry.is_dir()]
+            self.assertEqual((recovery / "previous").read_bytes(), old_song)
+
+        with patch("os.open", side_effect=open_directory), patch("os.fsync", side_effect=fsync), \
+             patch("os.replace", side_effect=replace):
+            self.run_with_html(
+                error=(RuntimeError, "rollback failed.*recovery directory"),
+                prior_pair=(old_song, old_media), check_error=check_error,
+            )
+
+    def test_unresolved_staging_directory_blocks_refresh_without_deletion(self):
+        old_song = b"1 PREVIOUS\n\nlocal test content\n\n"
+        old_media = b"1\n\n"
+
+        def setup(song, media):
+            recovery = song.parent / ".SGM.txt.unfinished"
+            recovery.mkdir()
+            (recovery / "previous").write_bytes(old_song)
+
+        def check_error(song, media):
+            self.assertEqual(song.read_bytes(), old_song)
+            self.assertEqual(media.read_bytes(), old_media)
+            recovery = song.parent / ".SGM.txt.unfinished"
+            self.assertEqual((recovery / "previous").read_bytes(), old_song)
+
+        self.run_with_html(
+            error=(RuntimeError, "Unresolved SGM staging directory"),
+            prior_pair=(old_song, old_media), setup=setup, check_error=check_error,
+        )
 
     def test_success_preserves_original_rendering_and_link_alignment(self):
         catalog, media = self.run_with_fixtures(

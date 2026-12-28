@@ -17,3 +17,7 @@ A serverless Telegram bot for church members to search for song lyrics, musical 
 - **Monitoring**: CloudWatch alarms with an isolated notification Lambda, retry backoff, and an encrypted dead-letter queue.
 - **CI/CD**: Pull requests targeting `main` run build, tests and catalog sanity checks without AWS access. A separate GitHub Actions workflow uses AWS OIDC authentication to deploy to staging on push to `main` and to production only by manual dispatch.
 - **Testing**: Comprehensive automated suite (`pytest tests`) with mocked AWS and Telegram services.
+
+## Manual SGM refresh safety
+
+Run only one refresh at a time, with catalog generation stopped. Both output files are validated and staged before replacement; ordinary replacement or directory-sync errors trigger compensating rollback. This is not a cross-file atomic transaction: a crash or concurrent reader can still observe a mixed pair. If the scraper reports an unresolved hidden staging directory beside either output, inspect the `previous` and `candidate` files and restore/verify **both** outputs as one matching pair before removing the recovery directories or generating the catalog. Do not delete backups or assume the visible files are matched solely because both exist.

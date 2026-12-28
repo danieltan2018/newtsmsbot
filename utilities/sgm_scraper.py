@@ -119,6 +119,22 @@ def link_records(text):
     return ids
 
 
+def sync_directory(directory):
+    descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def stage_bytes(path, contents, mode):
+    with path.open("xb") as handle:
+        os.fchmod(handle.fileno(), mode)
+        handle.write(contents)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def publish_outputs(book_text, media_text, count):
     expected = [str(i) for i in range(1, count + 1)]
     if not expected:
@@ -136,41 +152,89 @@ def publish_outputs(book_text, media_text, count):
         (Path("./media/sgm_links.txt"), media_text,
          lambda text: sum(line.strip().isnumeric() for line in text.splitlines())),
     ]
-    modes = {}
+    previous = {}
     for destination, _, count_previous in outputs:
+        pending = [path for path in destination.parent.glob(f".{destination.name}.*")
+                   if path.is_dir()]
+        if pending:
+            raise RuntimeError(
+                "Unresolved SGM staging directory; inspect and repair the output pair "
+                "before removing recovery directories and retrying: "
+                + ", ".join(str(path) for path in pending)
+            )
         if destination.is_symlink():
             raise RuntimeError(f"Output must not be a symlink: {destination}")
         if destination.exists():
-            old_count = count_previous(destination.read_text(encoding="utf-8-sig"))
+            original = destination.read_bytes()
+            old_count = count_previous(original.decode("utf-8-sig"))
             if count < old_count:
                 raise RuntimeError(
                     f"SGM refresh would shrink {destination} from {old_count} to {count} records"
                 )
-            modes[destination] = stat.S_IMODE(destination.stat().st_mode)
+            previous[destination] = (original, stat.S_IMODE(destination.stat().st_mode))
 
-    # Stage both complete files before replacing either. Each os.replace
-    # is atomic individually; two separate replacements are not a
-    # cross-file transaction (e.g. power loss between the renames).
+    # Stage both files and byte-for-byte backups in same-filesystem directories.
+    # cacheloader ignores directories, so leftovers cannot masquerade as books.
+    # Compensate for ordinary replace/sync failures. This is not a transaction
+    # spanning two files: a crash or concurrent reader can still see a mixed pair.
+    # Run only one refresh with catalog generation stopped.
     staged = []
+    replaced = []
+    preserve = set()
     try:
         for destination, contents, _ in outputs:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", newline="\n",
-                dir=destination.parent, prefix=f".{destination.name}.",
-                suffix=".tmp", delete=False
-            ) as handle:
-                temporary = Path(handle.name)
-                staged.append((temporary, destination))
-                if destination in modes:
-                    os.chmod(temporary, modes[destination])
-                handle.write(contents)
-                handle.flush()
-                os.fsync(handle.fileno())
-        for temporary, destination in staged:
-            os.replace(temporary, destination)
+            directory = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{destination.name}."))
+            staged.append((directory, destination))
+            original, mode = previous.get(destination, (None, 0o600))
+            if original is not None:
+                stage_bytes(directory / "previous", original, mode)
+            stage_bytes(directory / "candidate", contents.encode("utf-8"), mode)
+            sync_directory(directory)
+            sync_directory(destination.parent)
+        for directory, destination in staged:
+            os.replace(directory / "candidate", destination)
+            replaced.append((directory, destination))
+            sync_directory(directory)
+            sync_directory(destination.parent)
+    except BaseException as error:
+        # Keep any still-needed backups if compensation itself fails.
+        preserve.update(directory for directory, _ in replaced)
+        failures = []
+        for directory, destination in reversed(replaced):
+            try:
+                if destination in previous:
+                    # Keep the fsynced backup intact until rollback is durable.
+                    original, mode = previous[destination]
+                    stage_bytes(directory / "restore", original, mode)
+                    os.replace(directory / "restore", destination)
+                else:
+                    destination.unlink(missing_ok=True)
+                sync_directory(directory)
+                sync_directory(destination.parent)
+            except OSError as rollback_error:
+                failures.append(f"{destination}: {rollback_error} (recovery directory: {directory})")
+            else:
+                preserve.remove(directory)
+        if failures:
+            raise RuntimeError("SGM publication rollback failed; repair both outputs before use: "
+                               + "; ".join(failures)) from error
+        raise
     finally:
-        for temporary, _ in staged:
-            temporary.unlink(missing_ok=True)
+        for directory, destination in staged:
+            if directory not in preserve:
+                (directory / "candidate").unlink(missing_ok=True)
+                (directory / "previous").unlink(missing_ok=True)
+                (directory / "restore").unlink(missing_ok=True)
+                directory.rmdir()
+
+
+TITLE_BREAK_TAGS = (
+    "br", "address", "article", "aside", "blockquote", "details", "dialog", "div",
+    "dl", "dt", "dd", "fieldset", "figcaption", "figure", "footer", "form",
+    "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li", "main",
+    "menu", "nav", "ol", "p", "pre", "section", "summary", "table", "tbody",
+    "td", "th", "thead", "tfoot", "tr", "ul",
+)
 
 
 def stanza_text(paragraph):
@@ -205,7 +269,8 @@ for song, soup in song_links.items():
     base_title = unidecode(title_box.text)
     title_lines = base_title.splitlines()
     if (
-        not title_lines or not title_lines[0].strip()
+        title_box.find(TITLE_BREAK_TAGS) is not None
+        or not title_lines or not title_lines[0].strip()
         or any(line.strip() for line in title_lines[1:])
     ):
         raise RuntimeError(f"Invalid title (expected one nonempty first line) for {song}")
