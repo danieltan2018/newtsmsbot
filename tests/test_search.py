@@ -202,7 +202,7 @@ def test_official_links_loaded_and_sent_on_existing_song_message(tmp_path, monke
         "",
     ):
         ca.write_text(bad)
-        with pytest.raises(SystemExit, match="[Oo]fficial song page"):
+        with pytest.raises(SystemExit, match="(?i)official song page"):
             runpy.run_path(str(utilities / "cacheloader.py"))
         assert cache.read_bytes() == old_cache
     ca.write_text(valid)

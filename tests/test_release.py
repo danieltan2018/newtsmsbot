@@ -116,7 +116,7 @@ def test_song_callback_with_official_page_is_logged_after_one_successful_send(re
     asyncio.run(lf.answer_callback(update, ctx))
     update.effective_chat.send_message.assert_awaited_once()
     markup = update.effective_chat.send_message.await_args.kwargs["reply_markup"]
-    assert markup.inline_keyboard[-1][0].url == "https://cityalight.com/song/example/"
+    assert markup.inline_keyboard[0][0].url == "https://cityalight.com/song/example/"
     assert logs == [("CALLBACK", "SONG", official_song_callback)]
 
 
