@@ -170,9 +170,9 @@ def test_official_links_loaded_and_sent_on_existing_song_message(tmp_path, monke
             [expected[song]] if song in expected else []
         )
         if song in expected:
-            assert buttons[-1].text == "Official Song Page"
+            assert buttons[0].text == "Official Song Page"
         if song == "CA 1":
-            assert {b.callback_data for b in buttons[:-1]} == {
+            assert {b.callback_data for b in buttons[1:]} == {
                 "CHORDS CA 1", "SCORE CA 1", "MP3 CA 1", "PIANO EXAMPLE",
                 "VIDEO EXAMPLE", "PPT CA 1", "EXPLAIN CA 1",
             }

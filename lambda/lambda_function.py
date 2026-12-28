@@ -332,7 +332,7 @@ async def send_song(
             keyboard.extend(community_markup(active_group_id, song_number, len(group["users"]) - 1,
                                              show_roster=group.get("opt_in", False)))
     if song_number in SONG_PAGES:
-        keyboard.append([InlineKeyboardButton("Official Song Page", url=SONG_PAGES[song_number])])
+        keyboard.insert(0, [InlineKeyboardButton("Official Song Page", url=SONG_PAGES[song_number])])
     await update.effective_chat.send_message(
         text=lyrics, parse_mode=constants.ParseMode.HTML,
         link_preview_options=NO_PREVIEW,
