@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from bs4 import BeautifulSoup
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utilities"))
-from ca_scraper import BASE_URL, START_URL, TIMEOUT, fetch_document, refresh_catalog
+from ca_scraper import BASE_URL, MAX_REDIRECTS, START_URL, TIMEOUT, fetch_document, refresh_catalog
 
 
 def parse(markup):
@@ -224,6 +224,99 @@ class CityAlightScraperTests(unittest.TestCase):
                 parse_html.assert_not_called()
                 self.assertEqual(get.call_args.kwargs["timeout"], TIMEOUT)
                 self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+    @staticmethod
+    def response(status, location=None, content=b"synthetic"):
+        return SimpleNamespace(
+            status_code=status, content=content,
+            headers={"Location": location} if location is not None else {},
+        )
+
+    def test_same_origin_canonical_song_redirect_preserves_request_guards(self):
+        url = BASE_URL + "/song/example"
+        for location in ("/song/example/", "example/", BASE_URL + "/song/example/"):
+            with self.subTest(location=location):
+                request = Mock(side_effect=[self.response(301, location), self.response(200)])
+                parser = Mock(return_value="parsed")
+                self.assertEqual(fetch_document(url, request, parser), "parsed")
+                self.assertEqual([call.args[0] for call in request.call_args_list],
+                                 [url, url + "/"])
+                for call in request.call_args_list:
+                    self.assertFalse(call.kwargs["allow_redirects"])
+                    self.assertEqual(call.kwargs["timeout"], TIMEOUT)
+                parser.assert_called_once_with(b"synthetic", "html.parser")
+
+    def test_resources_redirect_and_multiple_same_site_hops(self):
+        request = Mock(side_effect=[
+            self.response(302, "/resources"),
+            self.response(307, "/resources/?edition=1"),
+            self.response(200),
+        ])
+        self.assertEqual(fetch_document(START_URL, request, Mock(return_value="parsed")), "parsed")
+        self.assertEqual([call.args[0] for call in request.call_args_list], [
+            START_URL, BASE_URL + "/resources", START_URL + "?edition=1",
+        ])
+
+    def test_redirect_rejects_missing_location_external_downgrade_and_non_catalog_path(self):
+        url = BASE_URL + "/song/example"
+        for location, message in (
+            (None, "missing redirect Location"),
+            ("  ", "missing redirect Location"),
+            ("https://example.org/song/example/", "outside CA catalog route"),
+            ("//example.org/song/example/", "outside CA catalog route"),
+            ("http://cityalight.com/song/example/", "outside CA catalog route"),
+            ("https://cityalight.com:443/song/example/", "outside CA catalog route"),
+            ("https://user@cityalight.com/song/example/", "outside CA catalog route"),
+            ("/resources/", "outside CA catalog route"),
+            ("/account/", "outside CA catalog route"),
+            ("/song/%2e%2e/account/", "outside CA catalog route"),
+        ):
+            with self.subTest(location=location):
+                request = Mock(return_value=self.response(301, location))
+                parser = Mock()
+                with self.assertRaisesRegex(RuntimeError, message):
+                    fetch_document(url, request, parser)
+                self.assertEqual(request.call_count, 1)
+                parser.assert_not_called()
+
+    def test_redirect_loop_and_hop_limit_abort_before_next_request(self):
+        url = BASE_URL + "/song/example"
+        loop = Mock(side_effect=[self.response(301, url + "/"), self.response(302, url)])
+        with self.assertRaisesRegex(RuntimeError, "Redirect loop"):
+            fetch_document(url, loop, Mock())
+        self.assertEqual(loop.call_count, 2)
+        endless = Mock(side_effect=[
+            self.response(301, f"/song/example-{index}")
+            for index in range(MAX_REDIRECTS + 1)
+        ])
+        parser = Mock()
+        with self.assertRaisesRegex(RuntimeError, "Too many redirects"):
+            fetch_document(url, endless, parser)
+        self.assertEqual(endless.call_count, MAX_REDIRECTS + 1)
+        parser.assert_not_called()
+
+    def test_http_failure_after_redirect_preserves_both_outputs(self):
+        url = BASE_URL + "/song/example"
+        for status in (429, 500):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                book = Path(directory) / "CA.txt"
+                media = Path(directory) / "ca_links.txt"
+                old_book = b"1 PREVIOUS\n\nsynthetic prior body\n\n"
+                old_media = b"1\n\n"
+                book.write_bytes(old_book)
+                media.write_bytes(old_media)
+                listing_html = b'<div class="album"><a href="/song/example">Synthetic</a></div>'
+                request = Mock(side_effect=[
+                    self.response(200, content=listing_html),
+                    self.response(301, url + "/"),
+                    self.response(status),
+                ])
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                    refresh_catalog(lambda page: fetch_document(page, request, BeautifulSoup),
+                                    transliterate, book, media)
+                self.assertEqual(book.read_bytes(), old_book)
+                self.assertEqual(media.read_bytes(), old_media)
+                self.assertEqual(request.call_count, 3)
 
     def test_off_origin_song_link_rejected(self):
         self.run_refresh({START_URL: album_listing("https://example.org/song/a/")},

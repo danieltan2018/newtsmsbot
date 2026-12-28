@@ -2,7 +2,7 @@
 
 import re
 import sys
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 
 from scraper_common import TITLE_BREAK_TAGS, publish_outputs, stanza_text
 
@@ -13,15 +13,53 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 }
 TIMEOUT = (10, 30)
+MAX_REDIRECTS = 5
+REDIRECT_CODES = {301, 302, 303, 307, 308}
 LYRIC_HEADINGS = {"lyrics", "traditional lyrics", "simplified lyrics"}
 CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
 
 
+def catalog_route(url):
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc != urlsplit(BASE_URL).netloc:
+        return None
+    path = unquote(parsed.path)
+    if path in {"/resources", "/resources/"}:
+        return "resources"
+    if (
+        path.startswith("/song/") and path.removeprefix("/song/").strip("/")
+        and not {".", ".."}.intersection(path.split("/"))
+    ):
+        return "song"
+    return None
+
+
 def fetch_document(url, request_get, parse_html):
-    response = request_get(url, headers=HEADERS, timeout=TIMEOUT, allow_redirects=False)
-    if not 200 <= response.status_code < 300:
-        raise RuntimeError(f"HTTP {response.status_code} at {url}")
-    return parse_html(response.content, "html.parser")
+    # Follow ordinary canonical redirects, never automatic cross-origin
+    # redirects or retries on failures.
+    route = catalog_route(url)
+    if route is None:
+        raise RuntimeError(f"Unexpected URL outside CA catalog routes: {url}")
+    url = urldefrag(url).url
+    visited = set()
+    for hop in range(MAX_REDIRECTS + 1):
+        if url in visited:
+            raise RuntimeError(f"Redirect loop at {url}")
+        visited.add(url)
+        response = request_get(url, headers=HEADERS, timeout=TIMEOUT, allow_redirects=False)
+        if 200 <= response.status_code < 300:
+            return parse_html(response.content, "html.parser")
+        if response.status_code not in REDIRECT_CODES:
+            raise RuntimeError(f"HTTP {response.status_code} at {url}")
+        location = (getattr(response, "headers", {}).get("Location") or "").strip()
+        if not location:
+            raise RuntimeError(f"HTTP {response.status_code} at {url}: missing redirect Location")
+        if hop == MAX_REDIRECTS:
+            raise RuntimeError(f"Too many redirects at {url}")
+        target = urldefrag(urljoin(url, location)).url
+        if catalog_route(target) != route:
+            raise RuntimeError(f"Unexpected redirect outside CA catalog route at {url}: {target}")
+        url = target
 
 
 def collect_song_links(soup):
