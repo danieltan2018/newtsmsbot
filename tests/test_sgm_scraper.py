@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, CData, NavigableString
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "utilities" / "sgm_scraper.py"
@@ -35,7 +35,7 @@ def listing(links, next_page=None):
 
 def song_document(title, *, missing=None, body="synthetic first line\nsecond line", resource_label=None):
     lyrics = Mock()
-    lyrics.find_all.return_value = [SimpleNamespace(text=body)] if body is not None else []
+    lyrics.find_all.return_value = [SimpleNamespace(text=body, find=lambda *_: None)] if body is not None else []
     resources = Mock()
     resources.find_all.return_value = (
         [SimpleNamespace(text=resource_label, attrs={"href": "https://example.org/resource"})]
@@ -93,7 +93,7 @@ class SGMScraperFetchTests(unittest.TestCase):
 
             dependencies = {
                 "requests": SimpleNamespace(get=get),
-                "bs4": SimpleNamespace(BeautifulSoup=parse),
+                "bs4": SimpleNamespace(BeautifulSoup=parse, CData=CData, NavigableString=NavigableString),
                 "unidecode": SimpleNamespace(unidecode=lambda text: text),
             }
             previous = Path.cwd()
@@ -151,6 +151,54 @@ class SGMScraperFetchTests(unittest.TestCase):
     def test_inline_title_markup_keeps_existing_representation(self):
         catalog, _ = self.run_with_html(title="Example <span><em>Title</em></span>")
         self.assertTrue(catalog.startswith("1 EXAMPLE TITLE\n\n"))
+
+    def test_explicit_html_breaks_survive_script_entrypoint(self):
+        catalog, media = self.run_with_html(
+            '<p>First synthetic line<br>Second synthetic line</p>'
+            '<p>Third synthetic line<br />Fourth synthetic line</p>'
+        )
+        self.assertEqual(
+            catalog,
+            "1 SYNTHETIC ITEM\n\nFirst synthetic line\nSecond synthetic line"
+            "\n\nThird synthetic line\nFourth synthetic line\n\n",
+        )
+        self.assertEqual(media, "1\nResource|https://example.org/resource\n\n")
+
+    def test_break_indentation_inline_text_and_explicit_empty_line(self):
+        catalog, _ = self.run_with_html(
+            '<p>\n <b>First</b> synthetic line\n<br />\n'
+            ' <em>Second</em> line<!-- ignored -->'
+            '<script>ignored</script><style>ignored</style><br/><br>\n'
+            '<span>Next line</span><br/>\n</p>'
+        )
+        self.assertEqual(
+            catalog,
+            "1 SYNTHETIC ITEM\n\nFirst synthetic line\nSecond line"
+            "\n\nNext line\n\n",
+        )
+
+    def test_non_break_paragraph_retains_existing_representation(self):
+        catalog, _ = self.run_with_html(
+            '<p>One <b>inline</b> phrase\nPlain text newline</p>'
+            '<p>Second paragraph</p>'
+        )
+        self.assertEqual(
+            catalog,
+            "1 SYNTHETIC ITEM\n\nOne inline phrase\nPlain text newline"
+            "\n\nSecond paragraph\n\n",
+        )
+
+    def test_empty_break_markup_preserves_existing_output_pair(self):
+        self.run_with_html(
+            '<p>\n <br><br />\n </p>',
+            error=(RuntimeError, "No nonblank lyric paragraphs"),
+        )
+
+    def test_explicit_blank_line_before_header_like_text_preserves_pair(self):
+        self.run_with_html(
+            '<p>First synthetic line<br><br>99 ambiguous header</p>',
+            error=(RuntimeError, "Unexpected SGM record numbers"),
+        )
 
     def test_listing_http_error_and_empty_page_preserve_both_outputs(self):
         self.run_with_fixtures(

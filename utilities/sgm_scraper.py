@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlsplit
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, CData, NavigableString
 from unidecode import unidecode
 
 base_url = "https://sovereigngracemusic.com/music/songs/"
@@ -237,6 +237,26 @@ TITLE_BREAK_TAGS = (
 )
 
 
+def stanza_text(paragraph):
+    """Preserve explicit HTML line breaks without splitting inline markup."""
+    if paragraph.find("br") is None:
+        # Retain the existing representation for paragraphs without breaks.
+        return paragraph.text
+
+    lines = [[]]
+    for node in paragraph.descendants:
+        if node.name == "br":
+            lines.append([])
+        elif type(node) in (NavigableString, CData):
+            # Match BeautifulSoup's default text-node types: comments,
+            # scripts and styles are not visible paragraph text.
+            lines[-1].append(str(node))
+
+    # Ignore HTML source indentation immediately around an explicit break.
+    # Repeated internal breaks still represent an explicit blank line.
+    return "\n".join("".join(line).strip(" \t\r\n") for line in lines).strip("\n")
+
+
 book = io.StringIO()
 media = io.StringIO()
 
@@ -259,7 +279,7 @@ for song, soup in song_links.items():
     lyrics_box = soup.find("div", class_="elementor-widget-theme-post-content")
     if not lyrics_box:
         continue
-    lyrics_stanzas = [stanza.text for stanza in lyrics_box.find_all("p")]
+    lyrics_stanzas = [stanza_text(stanza) for stanza in lyrics_box.find_all("p")]
     if not any(unidecode(stanza).strip() for stanza in lyrics_stanzas):
         raise RuntimeError(f"No nonblank lyric paragraphs for {song}")
     lyrics = title
