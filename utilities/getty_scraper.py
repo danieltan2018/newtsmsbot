@@ -1,8 +1,24 @@
-"""Refresh Getty lyrics and Official Song Pages with guarded publication."""
+"""Refresh Getty lyrics and Official Song Pages with guarded publication.
+
+Run from the repository root with the project's Python 3.10+ virtualenv and
+curl_cffi installed locally (kept out of Lambda requirements.txt and CI):
+
+    .venv/bin/python -m pip install -U curl_cffi
+
+Preview and resume across interruptions (cached song pages expire after 24h):
+
+    .venv/bin/python utilities/getty_scraper.py --output /tmp/getty_preview.txt --cache-dir /tmp/getty_cache
+
+Publish ./books/G.txt and ./media/g_links.txt reusing the same cache
+(tracked cache files are removed automatically after a default publish):
+
+    .venv/bin/python utilities/getty_scraper.py --cache-dir /tmp/getty_cache
+"""
 
 import argparse
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -17,12 +33,17 @@ from scraper_common import official_page_record, publish_outputs
 
 BASE_URL = "https://gettymusic.store"
 START_URL = BASE_URL + "/collections/all-songs?page=1&sort_by=created-ascending"
+IMPERSONATE = "chrome"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+}
 TIMEOUT = (10, 30)
-REQUEST_DELAY_SECONDS = 5
+REQUEST_DELAY_SECONDS = 1
 MAX_429_RETRIES = 2
 MAX_RETRY_AFTER = 60
 BACKOFF_BASE_SECONDS = 30
 DIAGNOSTIC_HEADERS = ("server", "cf-mitigated", "retry-after")
+CACHE_TTL_SECONDS = 24 * 60 * 60
 
 
 def http_error_message(response, url):
@@ -39,17 +60,14 @@ def http_error_message(response, url):
     return message
 
 
-def retry_after_delay(response, attempt, now):
+def parse_retry_after(response, now):
     headers = getattr(response, "headers", None) or {}
     raw = next((value for key, value in headers.items() if key.lower() == "retry-after"), None)
     if isinstance(raw, str) and raw.strip():
         text = raw.strip()
         if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text):
-            # Never shorten the server's requested wait, including very large values.
-            try:
-                return float(text)
-            except ValueError:
-                return MAX_RETRY_AFTER + 1
+            # Never shorten the server's requested wait; huge digits become inf.
+            return float(text)
         try:
             date = parsedate_to_datetime(text)
             if date.tzinfo is None:
@@ -57,7 +75,82 @@ def retry_after_delay(response, attempt, now):
             return max(0, date.timestamp() - now())
         except (TypeError, ValueError, OverflowError, AttributeError, OSError):
             pass
-    return BACKOFF_BASE_SECONDS * (2 ** attempt)
+    return None
+
+
+def retry_after_delay(response, attempt, now):
+    server_wait = parse_retry_after(response, now)
+    if server_wait is not None:
+        return server_wait
+    return min(BACKOFF_BASE_SECONDS * (2 ** attempt), MAX_RETRY_AFTER)
+
+
+class SongPageCache:
+    """Optional atomic disk cache for validated song HTML pages."""
+
+    def __init__(self, cache_dir, *, max_age_seconds=CACHE_TTL_SECONDS, now=None):
+        self.cache_dir = Path(cache_dir)
+        self.max_age_seconds = max_age_seconds
+        self.now = time.time if now is None else now
+        self._touched = set()
+        self.hits = 0
+        self.writes = 0
+
+    def _path_for(self, url):
+        if self.cache_dir.is_symlink():
+            raise RuntimeError(f"Cache directory must not be a symlink: {self.cache_dir}")
+        path = self.cache_dir / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()}.html"
+        if path.is_symlink():
+            raise RuntimeError(f"Cache file must not be a symlink: {path}")
+        return path
+
+    def read(self, url):
+        path = self._path_for(url)
+        if not path.exists():
+            return None
+        if self.max_age_seconds is not None and (self.now() - path.stat().st_mtime) > self.max_age_seconds:
+            return None
+        data = path.read_bytes()
+        self._touched.add(path)
+        self.hits += 1
+        return data
+
+    def write(self, url, content):
+        path = self._path_for(url)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self.cache_dir,
+                prefix=".song.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            self._touched.add(path)
+            self.writes += 1
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def clear_touched(self):
+        for path in list(self._touched):
+            if not path.is_symlink():
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._touched.clear()
+        if not self.cache_dir.is_symlink():
+            try:
+                self.cache_dir.rmdir()
+            except OSError:
+                pass
 
 
 class PacedFetcher:
@@ -70,7 +163,7 @@ class PacedFetcher:
         self.now = time.time if now is None else now
         self._has_fetched = False
 
-    def __call__(self, url):
+    def fetch_bytes(self, url):
         if self._has_fetched:
             self.sleep(REQUEST_DELAY_SECONDS)
         self._has_fetched = True
@@ -78,20 +171,25 @@ class PacedFetcher:
         for attempt in range(MAX_429_RETRIES + 1):
             response = self.request_get(url, timeout=TIMEOUT, allow_redirects=False)
             if 200 <= response.status_code < 300:
-                return self.parse_html(response.content, "html.parser")
+                return response.content
             if response.status_code != 429 or attempt == MAX_429_RETRIES:
                 raise RuntimeError(http_error_message(response, url))
-            delay = max(REQUEST_DELAY_SECONDS, retry_after_delay(response, attempt, self.now))
-            if delay > MAX_RETRY_AFTER:
+            server_wait = parse_retry_after(response, self.now)
+            if server_wait is not None and server_wait > MAX_RETRY_AFTER:
                 raise RuntimeError(
                     f"{http_error_message(response, url)}; Retry-After exceeds "
                     f"{MAX_RETRY_AFTER}s refresh patience, stopping"
                 )
+            fallback = min(BACKOFF_BASE_SECONDS * (2 ** attempt), MAX_RETRY_AFTER)
+            delay = max(REQUEST_DELAY_SECONDS, fallback if server_wait is None else server_wait)
             print(
                 f"HTTP 429 at {url}; retrying in {delay:.1f}s ({attempt + 1}/{MAX_429_RETRIES})",
                 file=sys.stderr, flush=True,
             )
             self.sleep(delay)
+
+    def __call__(self, url):
+        return self.parse_html(self.fetch_bytes(url), "html.parser")
 
 
 def own_url(page, link):
@@ -235,13 +333,22 @@ def strip_boundary_credits(lyrics):
     return "\n".join(lines[start:end])
 
 
-def build_records(fetch_page, transliterate):
+def build_records(fetch_page, transliterate, *, song_cache=None):
     song_links = collect_song_links(fetch_page)
     seen_bodies = set()
     records = []
     links = []
     for url in song_links:
-        soup = fetch_page(url)
+        raw_html = None
+        if song_cache is not None and isinstance(fetch_page, PacedFetcher):
+            cached = song_cache.read(url)
+            if cached is not None:
+                soup = fetch_page.parse_html(cached, "html.parser")
+            else:
+                raw_html = fetch_page.fetch_bytes(url)
+                soup = fetch_page.parse_html(raw_html, "html.parser")
+        else:
+            soup = fetch_page(url)
         title_box = soup.find("h1", {"class": "product-title"})
         if title_box is None:
             raise RuntimeError(f"Missing title at {url}")
@@ -265,6 +372,11 @@ def build_records(fetch_page, transliterate):
         )
         if lyrics_box is None:
             raise RuntimeError(f"Missing content container at {url}")
+
+        # Only cache responses that passed structural song-page checks so a
+        # soft-error HTTP 200 page cannot poison future resumable runs.
+        if raw_html is not None and song_cache is not None:
+            song_cache.write(url, raw_html)
 
         # A Piano Sketches product can repeat its base title as a standalone
         # heading. Recognize only this explicit suffix and preserve the old
@@ -345,8 +457,8 @@ def publish_catalog(destination, records):
             temporary.unlink(missing_ok=True)
 
 
-def refresh_catalog(destination, fetch_page, transliterate, media_path=None):
-    records, links = build_records(fetch_page, transliterate)
+def refresh_catalog(destination, fetch_page, transliterate, media_path=None, *, song_cache=None):
+    records, links = build_records(fetch_page, transliterate, song_cache=song_cache)
     if media_path is None:
         publish_catalog(destination, records)
     else:
@@ -354,30 +466,64 @@ def refresh_catalog(destination, fetch_page, transliterate, media_path=None):
     return len(records)
 
 
+def create_http_session():
+    try:
+        import curl_cffi
+        from curl_cffi import requests as curl_requests
+    except ImportError:
+        import requests
+        print("curl_cffi not installed; falling back to requests", file=sys.stderr, flush=True)
+        session = requests.Session()
+        session.headers.update(HEADERS)
+        return session
+    print(
+        f"Using curl_cffi {getattr(curl_cffi, '__version__', 'unknown')} (impersonate={IMPERSONATE})",
+        file=sys.stderr, flush=True,
+    )
+    return curl_requests.Session(impersonate=IMPERSONATE)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "--output", type=Path, default=Path("./books/G.txt"),
         help="Write a book-only preview to a different local path (default refresh also writes media/g_links.txt)",
     )
+    parser.add_argument(
+        "--cache-dir", type=Path, default=None,
+        help="Optional directory for validated song HTML pages (24h TTL; tracked files removed after default publish)",
+    )
     args = parser.parse_args(argv)
     # These are existing scraper dependencies. Import only when running
     # the actual command, so offline guards can be tested without them.
-    import requests
     from bs4 import BeautifulSoup
     from unidecode import unidecode
 
+    media_path = (
+        Path("./media/g_links.txt")
+        if args.output.resolve() == Path("./books/G.txt").resolve()
+        else None
+    )
     try:
-        with requests.Session() as session:
+        with create_http_session() as session:
             fetcher = PacedFetcher(session.get, BeautifulSoup)
+            song_cache = SongPageCache(args.cache_dir) if args.cache_dir is not None else None
             count = refresh_catalog(
                 args.output,
                 fetcher,
                 unidecode,
-                media_path=Path("./media/g_links.txt") if args.output.resolve() == Path("./books/G.txt").resolve() else None,
+                media_path=media_path,
+                song_cache=song_cache,
             )
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"ERROR: {exc}\n")
+    if song_cache is not None:
+        print(f"Song cache: {song_cache.hits} reused, {song_cache.writes} fetched", flush=True)
+        if media_path is not None:
+            song_cache.clear_touched()
     print(f"Wrote {count} records to {args.output}")
     return 0
 

@@ -1,6 +1,9 @@
 """Synthetic offline tests for the scraper's fail-safe publication path."""
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from email.utils import format_datetime
+import io
+import os
 from pathlib import Path
 import stat
 import sys
@@ -13,9 +16,10 @@ from bs4 import BeautifulSoup
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utilities"))
 from getty_scraper import (
-    BASE_URL, PacedFetcher, MAX_429_RETRIES, MAX_RETRY_AFTER,
-    REQUEST_DELAY_SECONDS, START_URL, TIMEOUT, collect_song_links,
-    http_error_message, main, publish_catalog, refresh_catalog, retry_after_delay,
+    BASE_URL, CACHE_TTL_SECONDS, HEADERS, IMPERSONATE, MAX_429_RETRIES,
+    MAX_RETRY_AFTER, PacedFetcher, REQUEST_DELAY_SECONDS, START_URL,
+    SongPageCache, TIMEOUT, collect_song_links, http_error_message, main,
+    parse_retry_after, publish_catalog, refresh_catalog, retry_after_delay,
 )
 
 
@@ -448,25 +452,219 @@ class GettyScraperSafetyTests(unittest.TestCase):
         parse.assert_not_called()
         self.assertIn("server=cloudflare", http_error_message(response, START_URL))
 
-    def test_default_and_explicit_default_path_publish_pair_but_alternate_is_book_only(self):
+    def test_fallback_backoff_never_claims_retry_after_exceeded(self):
+        self.assertIsNone(parse_retry_after(SimpleNamespace(headers={}), lambda: 0))
+        get = Mock(return_value=SimpleNamespace(status_code=429, headers={}, content=b"throttled"))
+        parse = Mock()
+        sleeps = []
+        with patch("getty_scraper.BACKOFF_BASE_SECONDS", MAX_RETRY_AFTER + 10):
+            with self.assertRaises(RuntimeError) as caught:
+                PacedFetcher(get, parse, sleep=sleeps.append)(START_URL)
+        self.assertIn("HTTP 429", str(caught.exception))
+        self.assertNotIn("Retry-After exceeds", str(caught.exception))
+        self.assertEqual(sleeps, [MAX_RETRY_AFTER, MAX_RETRY_AFTER])
+        parse.assert_not_called()
+
+    def test_song_cache_caches_only_validated_song_pages_and_skips_sleep_on_hit(self):
+        song_url = BASE_URL + "/products/a"
+        listing_html = b'<div class="songs-product-box"><a href="/products/a">A</a></div>'
+        song_html = (
+            b'<h1 class="product-title">Example A</h1>'
+            b'<div class="song-lyrics"><div class="content-container">'
+            b'<p>First line<br>Second line</p></div></div>'
+        )
+        soft_error_pages = (
+            (b"<html><body>Maintenance page</body></html>", "Missing title"),
+            (b'<h1 class="product-title">Maintenance</h1>', "Missing content container"),
+        )
+        fetched = []
+
+        def make_get(body_for_song):
+            def fake_get(url, timeout, allow_redirects):
+                fetched.append(url)
+                body = listing_html if url == START_URL else body_for_song
+                return SimpleNamespace(status_code=200, headers={}, content=body)
+            return fake_get
+
+        with tempfile.TemporaryDirectory() as temp:
+            cache_dir = Path(temp) / "cache"
+            target = Path(temp) / "catalog.txt"
+            cache = SongPageCache(cache_dir)
+
+            # Soft-error HTTP 200 song pages must fail validation and never be cached.
+            for bad_html, pattern in soft_error_pages:
+                with self.subTest(pattern=pattern):
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        refresh_catalog(
+                            target,
+                            PacedFetcher(make_get(bad_html), BeautifulSoup, sleep=lambda _: None),
+                            identity,
+                            song_cache=cache,
+                        )
+                    self.assertFalse(cache_dir.exists())
+
+            fetched.clear()
+            sleeps_first = []
+            self.assertEqual(
+                refresh_catalog(
+                    target,
+                    PacedFetcher(make_get(song_html), BeautifulSoup, sleep=sleeps_first.append),
+                    identity,
+                    song_cache=cache,
+                ),
+                1,
+            )
+            self.assertEqual(fetched, [START_URL, song_url])
+            self.assertEqual(sleeps_first, [REQUEST_DELAY_SECONDS])
+            self.assertEqual(len(list(cache_dir.glob("*.html"))), 1)
+            self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+            # Second run refreshes listing pages but serves the validated song from cache with no sleep.
+            sleeps_second = []
+            self.assertEqual(
+                refresh_catalog(
+                    target,
+                    PacedFetcher(make_get(song_html), BeautifulSoup, sleep=sleeps_second.append),
+                    identity,
+                    song_cache=cache,
+                ),
+                1,
+            )
+            self.assertEqual(fetched, [START_URL, song_url, START_URL])
+            self.assertEqual(sleeps_second, [])
+
+    def test_song_cache_expires_entries_older_than_ttl_and_clears_only_tracked_files(self):
+        url = BASE_URL + "/products/a"
+        with tempfile.TemporaryDirectory() as temp:
+            cache_dir = Path(temp) / "cache"
+            cache = SongPageCache(cache_dir, now=lambda: 1000.0)
+            cache.write(url, b"cached")
+            cached_file = next(cache_dir.glob("*.html"))
+            os.utime(cached_file, (1000.0, 1000.0))
+
+            fresh = SongPageCache(cache_dir, now=lambda: 1000.0 + CACHE_TTL_SECONDS - 1)
+            self.assertEqual(fresh.read(url), b"cached")
+            self.assertEqual(fresh.hits, 1)
+
+            stale = SongPageCache(cache_dir, now=lambda: 1000.0 + CACHE_TTL_SECONDS + 1)
+            self.assertIsNone(stale.read(url))
+            self.assertEqual(stale.hits, 0)
+
+            unrelated = cache_dir / "other.txt"
+            unrelated.write_text("keep")
+            fresh.clear_touched()
+            self.assertFalse(cached_file.exists())
+            self.assertTrue(unrelated.exists())
+            self.assertTrue(cache_dir.exists())
+
+            unrelated.unlink()
+            fresh.write(url, b"again")
+            fresh.clear_touched()
+            self.assertFalse(cache_dir.exists())
+
+    def test_main_clears_song_cache_on_default_publish_but_keeps_on_preview(self):
         session = Mock()
         session_cm = MagicMock()
         session_cm.__enter__.return_value = session
         session_cm.__exit__.return_value = False
+        curl_requests = SimpleNamespace(Session=Mock(return_value=session_cm))
         dependencies = {
+            "curl_cffi": SimpleNamespace(__version__="0.17.1", requests=curl_requests),
+            "curl_cffi.requests": curl_requests,
+            "bs4": SimpleNamespace(BeautifulSoup=Mock()),
+            "unidecode": SimpleNamespace(unidecode=identity),
+        }
+
+        def fake_refresh(output, fetcher, transliterate, media_path=None, *, song_cache=None):
+            song_cache.write(BASE_URL + "/products/a", b"ok")
+            return 1
+
+        with tempfile.TemporaryDirectory() as temp:
+            cache_dir = Path(temp) / "cache"
+            with patch.dict(sys.modules, dependencies), \
+                 patch("getty_scraper.refresh_catalog", side_effect=fake_refresh), \
+                 redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["--output", "./preview.txt", "--cache-dir", str(cache_dir)]), 0)
+                self.assertEqual(len(list(cache_dir.glob("*.html"))), 1)
+                self.assertEqual(main(["--cache-dir", str(cache_dir)]), 0)
+                self.assertFalse(cache_dir.exists())
+
+    def test_song_cache_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            real_dir = Path(temp) / "real"
+            real_dir.mkdir()
+            link_dir = Path(temp) / "link"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaisesRegex(RuntimeError, "must not be a symlink"):
+                SongPageCache(link_dir).read(BASE_URL + "/products/a")
+
+            cache = SongPageCache(real_dir)
+            cache.write(BASE_URL + "/products/a", b"ok")
+            cached_file = next(real_dir.glob("*.html"))
+            cached_file.unlink()
+            target_file = Path(temp) / "outside.html"
+            target_file.write_bytes(b"outside")
+            cached_file.symlink_to(target_file)
+            with self.assertRaisesRegex(RuntimeError, "must not be a symlink"):
+                cache.read(BASE_URL + "/products/a")
+
+    def test_main_prefers_curl_cffi_session_and_logs_backend(self):
+        session = Mock()
+        session_cm = MagicMock()
+        session_cm.__enter__.return_value = session
+        session_cm.__exit__.return_value = False
+        mock_session_cls = Mock(return_value=session_cm)
+        curl_requests = SimpleNamespace(Session=mock_session_cls)
+        dependencies = {
+            "curl_cffi": SimpleNamespace(__version__="0.17.1", requests=curl_requests),
+            "curl_cffi.requests": curl_requests,
+            "bs4": SimpleNamespace(BeautifulSoup=Mock()),
+            "unidecode": SimpleNamespace(unidecode=identity),
+        }
+        stderr = io.StringIO()
+        with patch.dict(sys.modules, dependencies), \
+             patch("getty_scraper.refresh_catalog", return_value=1) as refresh, \
+             redirect_stderr(stderr):
+            self.assertEqual(main(["--output", "./preview.txt", "--cache-dir", "/tmp/getty-test-cache"]), 0)
+        mock_session_cls.assert_called_once_with(impersonate=IMPERSONATE)
+        self.assertIn("Using curl_cffi 0.17.1", stderr.getvalue())
+        fetcher = refresh.call_args.args[1]
+        self.assertIsInstance(fetcher, PacedFetcher)
+        self.assertIs(fetcher.request_get, session.get)
+        song_cache = refresh.call_args.kwargs["song_cache"]
+        self.assertIsInstance(song_cache, SongPageCache)
+        self.assertEqual(song_cache.cache_dir, Path("/tmp/getty-test-cache"))
+        session_cm.__enter__.assert_called_once()
+        session_cm.__exit__.assert_called_once()
+
+    def test_default_and_explicit_default_path_publish_pair_but_alternate_is_book_only(self):
+        session = Mock()
+        session_cm = MagicMock()
+        session_cm.headers = {}
+        session_cm.__enter__.return_value = session
+        session_cm.__exit__.return_value = False
+        dependencies = {
+            "curl_cffi": None,
+            "curl_cffi.requests": None,
             "requests": SimpleNamespace(Session=Mock(return_value=session_cm)),
             "bs4": SimpleNamespace(BeautifulSoup=Mock()),
             "unidecode": SimpleNamespace(unidecode=identity),
         }
-        with patch.dict(sys.modules, dependencies), patch("getty_scraper.refresh_catalog", return_value=1) as refresh:
+        stderr = io.StringIO()
+        with patch.dict(sys.modules, dependencies), \
+             patch("getty_scraper.refresh_catalog", return_value=1) as refresh, \
+             redirect_stderr(stderr):
             for args in ([], ["--output", str(Path("./books/G.txt").resolve())]):
                 self.assertEqual(main(args), 0)
                 self.assertEqual(refresh.call_args.kwargs["media_path"], Path("./media/g_links.txt"))
                 fetcher = refresh.call_args.args[1]
                 self.assertIsInstance(fetcher, PacedFetcher)
                 self.assertIs(fetcher.request_get, session.get)
+                self.assertIsNone(refresh.call_args.kwargs["song_cache"])
             self.assertEqual(main(["--output", "./preview.txt"]), 0)
             self.assertIsNone(refresh.call_args.kwargs["media_path"])
+        self.assertEqual(session_cm.headers["User-Agent"], HEADERS["User-Agent"])
+        self.assertIn("falling back to requests", stderr.getvalue())
         self.assertEqual(session_cm.__enter__.call_count, 3)
         self.assertEqual(session_cm.__exit__.call_count, 3)
 
@@ -478,10 +676,13 @@ class GettyScraperSafetyTests(unittest.TestCase):
             session = Mock()
             session.get.return_value = response
             session_cm = MagicMock()
+            session_cm.headers = {}
             session_cm.__enter__.return_value = session
             session_cm.__exit__.return_value = False
             dependencies = {
-                        "requests": SimpleNamespace(Session=Mock(return_value=session_cm)),
+                "curl_cffi": None,
+                "curl_cffi.requests": None,
+                "requests": SimpleNamespace(Session=Mock(return_value=session_cm)),
                 "bs4": SimpleNamespace(BeautifulSoup=Mock()),
                 "unidecode": SimpleNamespace(unidecode=identity),
             }
