@@ -10,7 +10,7 @@ from scraper_common import TITLE_BREAK_TAGS, publish_outputs, stanza_text
 
 base_url = "https://sovereigngracemusic.com/music/songs/"
 headers = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 }
 
 

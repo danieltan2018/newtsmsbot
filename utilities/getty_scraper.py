@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlsplit
 BASE_URL = "https://gettymusic.store"
 START_URL = BASE_URL + "/collections/all-songs?page=1&sort_by=created-ascending"
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 }
 TIMEOUT = (10, 30)
 
