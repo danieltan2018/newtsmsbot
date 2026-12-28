@@ -232,7 +232,7 @@ To know and walk in Your ways
 
 9 A TI LA GLORIA (ALTROGGE)
 
-VERSO 1 
+VERSO 1
 Oh gran Senor, me asombra tu grandeza
 Con solo hablar sostienes la creacion
 Haras cumplir siempre todos tus planes
@@ -459,7 +459,7 @@ And melt my eyes to tears
 
 16 ALAS! AND DID MY SAVIOR BLEED? (TRADITIONAL)
 
-VERSE 1 
+VERSE 1
 Alas! and did my Savior bleed
 And did my Sovereign die?
 Would He devote that sacred head
@@ -469,7 +469,7 @@ He groaned upon the tree?
 Amazing pity, grace unknown,
 And love beyond degree!
 
-VERSE 2 
+VERSE 2
 Well might the sun in darkness hide
 And shut His glories in,
 When Christ the mighty Maker died
@@ -479,7 +479,7 @@ While His dear cross appears.
 Dissolve my heart in thankfulness
 And melt my eyes with tears.
 
-VERSE 3 
+VERSE 3
 But drops of grief can ne'er repay
 The debt of love I owe;
 Here, Lord, I give myself away,
@@ -1795,7 +1795,7 @@ VERSE 1
 Before the skies were stretched abroad
 From everlasting was the Word
 God was He; the Word was God
-And He must be adored 
+And He must be adored
 By the Word all came to be
 The universe and all contained
 Showing God's authority
@@ -1812,7 +1812,7 @@ VERSE 2
 Though His glories still proceed
 Never changing from our Lord
 He laid down His majesty
-And took on human form 
+And took on human form
 Mortals here beheld His face
 The Heav'nly Father's perfect Son
 Full of truth and full of grace
@@ -7223,7 +7223,7 @@ As generations sing of wonders You have done
 Your strong and mighty deeds are always near
 O God Most High, Your name will be revered
 
-CHORUS 
+CHORUS
 How great is the Lord and greatly to be praised!
 How great is the Lord our God
 How great is the Lord and greatly to be praised!
@@ -9412,7 +9412,7 @@ Rendimos nuestra adoracion
 
 295 LA SALVACION ES DEL SENOR
 
-VERSO 1 
+VERSO 1
 Aunque el mal se levante contra mi
 No temere, no temere
 Y aunque vea mi carne perecer
@@ -11420,7 +11420,7 @@ Vida y tu Palabra obro
 A tu Hijo conoci
 Su evangelio me salvo
 
-VERSO 3 
+VERSO 3
 Ahora ayudame a vivir
 De tu gracia a depender
 Guarda mi alma y corazon
@@ -12326,19 +12326,19 @@ Would vanquish death and rise
 
 384 PLEAD FOR ME
 
-VERSE 1 
+VERSE 1
 When I am weak I lift up my eyes
 To see my Savior plead for me
 When fear closes in and doubt sows a seed
 I know my Savior pleads for me
 
-CHORUS 
+CHORUS
 Of Your love there is no doubt
 Of Your mercies I am sure
 Jesus knows my need and for me intercedes
 All my hope is Christ
 
-VERSE 2 
+VERSE 2
 When sins rise up I fall to my knees
 To see my Savior plead for me
 Storms may rage on, but this is my peace:
@@ -14098,7 +14098,7 @@ By his death I live again
 
 441 THE GOSPEL WAS PROMISED
 
-VERSE 1 
+VERSE 1
 The gospel was promised by sages and prophets
 The Scriptures spoke of a Son
 Descendant of David, and yet uncreated

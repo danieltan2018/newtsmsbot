@@ -18,7 +18,7 @@ import ai
 import boto3
 import groups
 import templates
-from cache import CA_LINKS, CHORDS, MP3, PIANO, SCORES, SGM_LINKS, SONGS, TITLES, VIDEOS
+from cache import CHORDS, MP3, PIANO, SCORES, SONGS, SONG_PAGES, TITLES, VIDEOS
 from db import bounded_log_write, table
 from lookup import SONGS_LOOKUP, TITLES_LOOKUP
 from rapidfuzz import fuzz, process
@@ -295,17 +295,6 @@ def make_button(song_number, option, callback_prefix, button_text):
     return []
 
 
-async def send_link_buttons(update: Update, links, source, song_number) -> None:
-    keyboard = [
-        [InlineKeyboardButton(key, url=value)] for key, value in links.items()
-    ]
-    await send_and_log(
-        update, f"Links provided by {source}", "LINKS", request=source, response=song_number,
-        link_preview_options=NO_PREVIEW,
-        reply_markup=InlineKeyboardMarkup(keyboard),
-    )
-
-
 def community_send_label(count):
     return templates.group_send_button.format(n=count, s="" if count == 1 else "s")
 
@@ -342,17 +331,14 @@ async def send_song(
         if group:
             keyboard.extend(community_markup(active_group_id, song_number, len(group["users"]) - 1,
                                              show_roster=group.get("opt_in", False)))
+    if song_number in SONG_PAGES:
+        keyboard.insert(0, [InlineKeyboardButton("Official Song Page", url=SONG_PAGES[song_number])])
     await update.effective_chat.send_message(
         text=lyrics, parse_mode=constants.ParseMode.HTML,
         link_preview_options=NO_PREVIEW,
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
-    if song_number in CA_LINKS:
-        await send_link_buttons(update, CA_LINKS[song_number], "cityalight.com", song_number)
-    if song_number in SGM_LINKS:
-        await send_link_buttons(update, SGM_LINKS[song_number], "sovereigngracemusic.com", song_number)
-    # Preserve the live success-log payload and timing: after lyrics and links
-    # have all been sent. SONG callbacks record only the song number.
+    # Preserve the search/callback success log after sending the song.
     response = song_number if event == "CALLBACK" else f"{song_number} {title}"
     saveLog(update.effective_user, event, request, response)
     if COMMUNITY_ENABLED and update.effective_chat.type == constants.ChatType.PRIVATE:
