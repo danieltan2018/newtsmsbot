@@ -1,6 +1,8 @@
 """Synthetic structural regressions for CityAlight's manual scraper."""
 
 from pathlib import Path
+from contextlib import redirect_stderr
+from io import StringIO
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -120,16 +122,56 @@ class CityAlightScraperTests(unittest.TestCase):
              '<div class="et_pb_column"><div class="et_pb_text"><p>Line A<br>Line B</p></div></div>',
              "same column"),
             (column("Lyrics", "<p>Only a heading</p>"), "insufficient lyric lines"),
-            (column("Lyrics", "<div>Outside text</div><p>Line A<br>Line B</p>"),
-             "text outside"),
-            (column("Lyrics", "<p>First paragraph<p>Nested paragraph</p></p>"),
-             "paragraph structure"),
         ):
             with self.subTest(expected=expected):
                 self.run_refresh({
                     START_URL: album_listing("/song/example/"),
                     url: song_page("Example", columns),
                 }, error=(RuntimeError, expected))
+
+    def test_mixed_text_before_between_and_after_paragraphs_is_preserved(self):
+        url = BASE_URL + "/song/example/"
+        markup = (
+            'Leading <span>synthetic</span> text'
+            '<p><strong>Verse 1</strong><br>First <em>inline</em> phrase<br>\nSecond line</p>'
+            'Inter<span>stitial</span> text<br><br>More direct text'
+            '<div>Wrapper <span>text</span><p>Nested block<br>Next line</p>After block</div>'
+            'Trailing <span>text</span>'
+        )
+        diagnostics = StringIO()
+        with redirect_stderr(diagnostics):
+            _, book, media = self.run_refresh({
+                START_URL: album_listing("/song/example/"),
+                url: song_page("Example", column("Lyrics", markup)),
+            })
+        self.assertEqual(book, "1 EXAMPLE\n\nLeading synthetic text\n\n"
+                               "Verse 1\nFirst inline phrase\nSecond line\n\n"
+                               "Interstitial text\n\nMore direct text\n\n"
+                               "Wrapper text\n\nNested block\nNext line\n\n"
+                               "After block\n\nTrailing text\n\n")
+        self.assertIn("Rendering mixed lyrics text and blocks", diagnostics.getvalue())
+        self.assertEqual(media, "1\nResource|https://example.org/resource\n\n")
+
+    def test_nested_paragraphs_preserve_text_once_in_document_order(self):
+        url = BASE_URL + "/song/example/"
+        _, book, _ = self.run_refresh({
+            START_URL: album_listing("/song/example/"),
+            url: song_page("Example", column(
+                "Lyrics", "<p>Outer paragraph<p>Nested paragraph<br>Inner line</p>Outer tail</p>"
+            )),
+        })
+        self.assertEqual(book, "1 EXAMPLE\n\nOuter paragraph\n\nNested paragraph\nInner line"
+                               "\n\nOuter tail\n\n")
+
+    def test_no_paragraph_body_preserves_explicit_breaks_and_inline_nodes(self):
+        url = BASE_URL + "/song/example/"
+        _, book, _ = self.run_refresh({
+            START_URL: album_listing("/song/example/"),
+            url: song_page("Example", column(
+                "Lyrics", "Line <span>one</span><br>\n  Line two<br><br>Line three"
+            )),
+        })
+        self.assertEqual(book, "1 EXAMPLE\n\nLine one\nLine two\n\nLine three\n\n")
 
     def test_empty_listing_and_invalid_title_do_not_replace_pair(self):
         self.run_refresh({START_URL: album_listing()}, error=(RuntimeError, "No song links"))

@@ -49,6 +49,51 @@ def heading_label(module):
     return " ".join(module.get_text().split()).rstrip(":").casefold()
 
 
+def render_mixed_body(inner):
+    """Render the older mixed text/block layout without discarding text."""
+    # Use the parser's normal visible text nodes, not arbitrary tag.text
+    # calls (which duplicate nested blocks and split inline phrases).
+    visible = {id(node) for node in inner.strings}
+    buffer = []
+    parts = []
+    pending = 0
+
+    def boundary(lines=0, explicit=False):
+        nonlocal pending
+        text = "".join(buffer).strip(" \t\r\n")
+        buffer.clear()
+        if text:
+            if parts:
+                parts.append("\n" * pending)
+            parts.append(text)
+            pending = lines
+        elif explicit:
+            pending += lines
+        else:
+            # Adjacent start/end boundaries from nested blocks are one
+            # separator, not successive empty stanzas.
+            pending = max(pending, lines)
+
+    def visit(node):
+        if id(node) in visible:
+            buffer.append(str(node))
+        elif node.name == "br":
+            boundary(1, explicit=True)
+        elif node.name is not None:
+            block = node.name in TITLE_BREAK_TAGS
+            if block:
+                boundary(2)
+            for child in node.children:
+                visit(child)
+            if block:
+                boundary(2)
+
+    for child in inner.children:
+        visit(child)
+    boundary()
+    return "".join(parts)
+
+
 def select_lyrics(soup, url):
     headings = {}
     for module in soup.select(".et_pb_text"):
@@ -74,14 +119,21 @@ def select_lyrics(soup, url):
     ):
         raise RuntimeError(f"Missing adjacent {label} body in the same column at {url}")
     inner = body.select_one(".et_pb_text_inner")
-    paragraphs = inner.find_all("p") if inner is not None else []
-    if not paragraphs or any(paragraph.find("p") is not None for paragraph in paragraphs):
-        raise RuntimeError(f"Unsupported {label} paragraph structure at {url}")
+    if inner is None:
+        raise RuntimeError(f"Missing {label} text container at {url}")
+    paragraphs = inner.find_all("p")
     paragraph_nodes = {id(node) for paragraph in paragraphs for node in paragraph.descendants}
-    if any(node.strip() and id(node) not in paragraph_nodes for node in inner.strings):
-        raise RuntimeError(f"Unsupported text outside {label} paragraphs at {url}")
-    stanzas = [stanza_text(paragraph).strip() for paragraph in paragraphs]
-    lyrics = "\n\n".join(stanza for stanza in stanzas if stanza)
+    mixed = (
+        not paragraphs
+        or any(paragraph.find("p") is not None for paragraph in paragraphs)
+        or any(node.strip() and id(node) not in paragraph_nodes for node in inner.strings)
+    )
+    if mixed:
+        print(f"WARNING: Rendering mixed {label} text and blocks at {url}", file=sys.stderr)
+        lyrics = render_mixed_body(inner)
+    else:
+        stanzas = [stanza_text(paragraph).strip() for paragraph in paragraphs]
+        lyrics = "\n\n".join(stanza for stanza in stanzas if stanza)
     if sum(bool(line.strip()) for line in lyrics.splitlines()) < 2:
         raise RuntimeError(f"Missing or insufficient lyric lines in {label} body at {url}")
     return lyrics, label
