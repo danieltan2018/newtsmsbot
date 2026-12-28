@@ -7,7 +7,7 @@ import stat
 import tempfile
 
 
-OFFICIAL_PAGE_LABEL = "Official song page"
+OFFICIAL_PAGE_LABEL = "Official Song Page"
 
 
 def official_page_record(number, url):

@@ -56,7 +56,7 @@ for book, filename, host in (
     expected = {song for song in songs if song.startswith(book + " ")}
     if not os.path.exists(path):
         if expected:
-            raise SystemExit(f"Missing official song pages in {path}")
+            raise SystemExit(f"Missing Official Song Pages in {path}")
         continue
     with open(path, "r", encoding="UTF8") as source:
         contents = source.read().strip()
@@ -64,16 +64,16 @@ for book, filename, host in (
     for group in re.split(r"\n[ \t]*\n", contents) if contents else []:
         rows = group.splitlines()
         if len(rows) != 2 or not rows[0].isnumeric() or rows[1].count("|") != 1:
-            raise SystemExit(f"Malformed official song page group in {path}")
+            raise SystemExit(f"Malformed Official Song Page group in {path}")
         song_number = book + " " + rows[0]
         label, url = rows[1].split("|")
         parts = urlsplit(url)
         if (label != OFFICIAL_PAGE_LABEL or song_number in found
                 or song_number not in expected or parts.scheme != "https" or parts.netloc != host):
-            raise SystemExit(f"Invalid official song page for {song_number} in {path}")
+            raise SystemExit(f"Invalid Official Song Page for {song_number} in {path}")
         found[song_number] = url
     if found.keys() != expected:
-        raise SystemExit(f"Official song page IDs do not match the {book} catalog in {path}")
+        raise SystemExit(f"Official Song Page IDs do not match the {book} catalog in {path}")
     song_pages.update(found)
 
 f = open("./lambda/cache.py", "w", encoding="UTF-8")

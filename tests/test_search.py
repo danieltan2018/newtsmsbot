@@ -134,7 +134,7 @@ def test_official_links_loaded_and_sent_on_existing_song_message(tmp_path, monke
     for book, filename in (("CA", "ca_links.txt"), ("SGM", "sgm_links.txt"), ("G", "g_links.txt")):
         (tmp_path / f"books/{book}.txt").write_text("1 EXAMPLE\n\n" + long_body + "\n")
         (tmp_path / f"media/{filename}").write_text(
-            f"1\nOfficial song page|{expected[book + ' 1']}\n\n"
+            f"1\nOfficial Song Page|{expected[book + ' 1']}\n\n"
         )
     (tmp_path / "books/TSMS.txt").write_text("1 OTHER\n\nSynthetic first line\nSecond line\n\n")
     for filename in ("tsms_chords.txt", "cm_chords.txt"):
@@ -170,7 +170,7 @@ def test_official_links_loaded_and_sent_on_existing_song_message(tmp_path, monke
             [expected[song]] if song in expected else []
         )
         if song in expected:
-            assert buttons[-1].text == "Official song page"
+            assert buttons[-1].text == "Official Song Page"
         if song == "CA 1":
             assert {b.callback_data for b in buttons[:-1]} == {
                 "CHORDS CA 1", "SCORE CA 1", "MP3 CA 1", "PIANO EXAMPLE",
@@ -190,15 +190,15 @@ def test_official_links_loaded_and_sent_on_existing_song_message(tmp_path, monke
     cache = tmp_path / "lambda/cache.py"
     valid = ca.read_text()
     old_cache = cache.read_bytes()
-    row = "Official song page|https://cityalight.com/song/example/"
+    row = "Official Song Page|https://cityalight.com/song/example/"
     for bad in (
         "1\nOther resource|https://example.org/old\n\n",
         f"1\n{row}|unexpected\n\n",
         f"1\n{row}\n\n1\n{row}\n\n",
         f"2\n{row}\n\n",
         f"1\n{row}\n{row}\n\n",
-        "1\nOfficial song page|http://cityalight.com/song/example/\n\n",
-        "1\nOfficial song page|https://other.example/song/example/\n\n",
+        "1\nOfficial Song Page|http://cityalight.com/song/example/\n\n",
+        "1\nOfficial Song Page|https://other.example/song/example/\n\n",
         "",
     ):
         ca.write_text(bad)
@@ -213,6 +213,6 @@ def test_official_links_loaded_and_sent_on_existing_song_message(tmp_path, monke
     assert cache.read_bytes() == old_cache
     (tmp_path / "books/CA.txt").write_text("1 EXAMPLE\n\nSynthetic body\n\n")
     (tmp_path / "media/g_links.txt").unlink()
-    with pytest.raises(SystemExit, match="Missing official song pages"):
+    with pytest.raises(SystemExit, match="Missing Official Song Pages"):
         runpy.run_path(str(utilities / "cacheloader.py"))
     assert cache.read_bytes() == old_cache

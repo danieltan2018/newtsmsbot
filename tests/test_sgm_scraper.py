@@ -163,7 +163,7 @@ class SGMScraperFetchTests(unittest.TestCase):
             "1 SYNTHETIC ITEM\n\nFirst synthetic line\nSecond synthetic line"
             "\n\nThird synthetic line\nFourth synthetic line\n\n",
         )
-        self.assertEqual(media, f"1\nOfficial song page|{BASE}a/\n\n")
+        self.assertEqual(media, f"1\nOfficial Song Page|{BASE}a/\n\n")
 
     def test_break_indentation_inline_text_and_explicit_empty_line(self):
         catalog, _ = self.run_with_html(
@@ -239,7 +239,7 @@ class SGMScraperFetchTests(unittest.TestCase):
         )
         self.assertTrue(catalog.startswith("1 FIRST EXAMPLE"))
         self.assertIn("2 SECOND EXAMPLE", catalog)
-        self.assertEqual(media, f"1\nOfficial song page|{BASE}a/\n\n2\nOfficial song page|{BASE}b/\n\n")
+        self.assertEqual(media, f"1\nOfficial Song Page|{BASE}a/\n\n2\nOfficial Song Page|{BASE}b/\n\n")
 
     def test_cyclic_listing_preserves_both_outputs(self):
         self.run_with_fixtures(
@@ -334,7 +334,7 @@ class SGMScraperFetchTests(unittest.TestCase):
             },
         )
         self.assertEqual(catalog, "1 EXAMPLE TITLE\n\n\nsynthetic first line\nsecond line\n\n")
-        self.assertEqual(media, f"1\nOfficial song page|{BASE}a/\n\n")
+        self.assertEqual(media, f"1\nOfficial Song Page|{BASE}a/\n\n")
 
     def test_unneeded_external_resource_markup_does_not_affect_official_link(self):
         _, media = self.run_with_fixtures(
@@ -344,7 +344,7 @@ class SGMScraperFetchTests(unittest.TestCase):
                 b"song": song_document("Sample", missing="resources"),
             },
         )
-        self.assertEqual(media, f"1\nOfficial song page|{BASE}a/\n\n")
+        self.assertEqual(media, f"1\nOfficial Song Page|{BASE}a/\n\n")
 
     def test_shrinking_candidate_rejected_but_skip_policy_retained(self):
         responses = {
@@ -367,7 +367,7 @@ class SGMScraperFetchTests(unittest.TestCase):
         )
         catalog, media = self.run_with_fixtures(responses, documents())
         self.assertTrue(catalog.startswith("1 ONE VALID RECORD"))
-        self.assertEqual(media, f"1\nOfficial song page|{BASE}b/\n\n")
+        self.assertEqual(media, f"1\nOfficial Song Page|{BASE}b/\n\n")
 
     def test_second_stage_failure_preserves_both_outputs(self):
         real_temp = tempfile.mkdtemp
@@ -518,7 +518,7 @@ class SGMScraperFetchTests(unittest.TestCase):
         self.assertEqual(
             catalog, "1 EXAMPLE TITLE\n\nsynthetic first line\nsecond line\n\n"
         )
-        self.assertEqual(media, f"1\nOfficial song page|{BASE}a/\n\n")
+        self.assertEqual(media, f"1\nOfficial Song Page|{BASE}a/\n\n")
 
 
 if __name__ == "__main__":

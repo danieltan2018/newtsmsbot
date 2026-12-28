@@ -82,7 +82,7 @@ class CityAlightScraperTests(unittest.TestCase):
         })
         self.assertEqual(count, 1)
         self.assertEqual(book, "1 EXAMPLE (MANDARIN)\n\nVerse 1\n简体甲\n简体乙\n\n")
-        self.assertEqual(media, f"1\nOfficial song page|{url}\n\n")
+        self.assertEqual(media, f"1\nOfficial Song Page|{url}\n\n")
 
     def test_actual_script_preserved_without_mandarin_title_marker(self):
         url = BASE_URL + "/song/example/"
@@ -164,7 +164,7 @@ class CityAlightScraperTests(unittest.TestCase):
                                "Wrapper text\n\nNested block\nNext line\n\n"
                                "After block\n\nTrailing text\n\n")
         self.assertIn("Rendering mixed lyrics text and blocks", diagnostics.getvalue())
-        self.assertEqual(media, f"1\nOfficial song page|{url}\n\n")
+        self.assertEqual(media, f"1\nOfficial Song Page|{url}\n\n")
 
     def test_nested_paragraphs_preserve_text_once_in_document_order(self):
         url = BASE_URL + "/song/example/"
@@ -207,7 +207,7 @@ class CityAlightScraperTests(unittest.TestCase):
             BASE_URL + "/song/b/": song_page("Example B", column("Lyrics", "<p>Line C<br>Line D</p>")),
         })
         self.assertEqual(count, 2)
-        self.assertEqual(media.count("Official song page|"), 2)
+        self.assertEqual(media.count("Official Song Page|"), 2)
 
     def test_shrinking_output_and_second_replace_failure_preserve_both_files(self):
         import os
