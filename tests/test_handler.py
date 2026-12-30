@@ -1,4 +1,5 @@
 """lambda_handler: envelope parsing, secret check, and the async handoff."""
+import base64
 import json
 from types import SimpleNamespace
 
@@ -39,7 +40,8 @@ def harness(monkeypatch):
 
 def envelope(update=UPDATE, secret="s3cret"):
     headers = {"x-telegram-bot-api-secret-token": secret} if secret else {}
-    return {"body": json.dumps(update), "headers": headers}
+    return {"version": "2.0", "requestContext": {"http": {"method": "POST"}},
+            "body": json.dumps(update), "headers": headers}
 
 
 def test_function_url_request_is_acknowledged_and_handed_off(harness):
@@ -65,17 +67,112 @@ def test_handoff_failure_falls_back_to_inline(harness, monkeypatch):
     assert processed == [5]
 
 
-def test_raw_update_without_envelope_is_processed_inline(harness, monkeypatch):
+@pytest.mark.parametrize("configured", ["s3cret", ""])
+def test_unknown_direct_update_rejected(harness, monkeypatch, configured):
+    monkeypatch.setattr(lf, "WEBHOOK_SECRET", configured)
     processed, fake = harness
-    monkeypatch.setattr(lf, "WEBHOOK_SECRET", "")               # direct/raw invocation has no headers
-    assert lf.lambda_handler(dict(UPDATE), CTX) == {"statusCode": 200}
+    assert lf.lambda_handler(dict(UPDATE), CTX) == {"statusCode": 401}
+    assert processed == [] and fake.calls == []
+
+
+@pytest.mark.parametrize("configured", ["", "invalid secret", "é", "a" * 257])
+def test_invalid_webhook_configuration_fails_closed(harness, monkeypatch, configured):
+    monkeypatch.setattr(lf, "WEBHOOK_SECRET", configured)
+    processed, fake = harness
+    assert lf.lambda_handler(envelope(secret=configured), CTX) == {"statusCode": 401}
+    assert processed == [] and fake.calls == []
+
+
+@pytest.mark.parametrize("headers", [
+    None, "bad headers", [], {},
+    {"x-telegram-bot-api-secret-token": "incorrect"},
+    {"x-telegram-bot-api-secret-token": "é"},
+    {"x-telegram-bot-api-secret-token": 123},
+    {"x-telegram-bot-api-secret-token": ["s3cret"]},
+    {"x-telegram-bot-api-secret-token": "s3cret", "X-Telegram-Bot-Api-Secret-Token": "s3cret"},
+])
+def test_invalid_webhook_headers_rejected(harness, headers):
+    processed, fake = harness
+    event = {**envelope(), "headers": headers}
+    assert lf.lambda_handler(event, CTX) == {"statusCode": 401}
+    assert processed == [] and fake.calls == []
+
+
+def test_http_body_and_headers_envelope_is_supported(harness):
+    processed, fake = harness
+    event = envelope()
+    del event["version"], event["requestContext"]
+    assert lf.lambda_handler(event, CTX) == {"statusCode": 200}
+    assert processed == [] and len(fake.calls) == 1
+
+
+def test_webhook_header_is_case_insensitive(harness):
+    processed, fake = harness
+    event = {**envelope(), "headers": {"X-Telegram-Bot-Api-Secret-Token": "s3cret"}}
+    assert lf.lambda_handler(event, CTX) == {"statusCode": 200}
+    assert processed == [] and len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("metadata", [{"version": "2.0"}, {"requestContext": {"http": {}}}, {"headers": {}}])
+def test_bodyless_http_request_requires_authentication(harness, metadata):
+    processed, fake = harness
+    assert lf.lambda_handler(metadata, CTX) == {"statusCode": 401}
+    assert processed == [] and fake.calls == []
+
+
+def test_authenticated_request_requires_body(harness):
+    processed, fake = harness
+    event = envelope()
+    del event["body"]
+    assert lf.lambda_handler(event, CTX) == {"statusCode": 400}
+    assert processed == [] and fake.calls == []
+
+
+@pytest.mark.parametrize("internal_event", [{"healthCheck": 1}, {lf.ASYNC_KEY: UPDATE}])
+def test_http_request_cannot_be_treated_as_internal_event(harness, internal_event):
+    processed, fake = harness
+    assert lf.lambda_handler({**envelope(secret=None), **internal_event}, CTX) == {"statusCode": 401}
+    assert lf.lambda_handler(envelope(update=internal_event), CTX) == {"statusCode": 400}
+    assert processed == [] and fake.calls == []
+
+
+def test_base64_encoded_authenticated_request(harness):
+    processed, fake = harness
+    event = envelope()
+    event["body"] = base64.b64encode(event["body"].encode()).decode()
+    event["isBase64Encoded"] = True
+    assert lf.lambda_handler(event, CTX) == {"statusCode": 200}
+    assert processed == [] and len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("body", ["!!", "AA==", "☀", None, []])
+def test_malformed_authenticated_base64_body(harness, body):
+    processed, fake = harness
+    event = {**envelope(), "body": body, "isBase64Encoded": True}
+    assert lf.lambda_handler(event, CTX) == {"statusCode": 400}
+    assert processed == [] and fake.calls == []
+
+
+@pytest.mark.parametrize("payload", [None, [], {}, "invalid"])
+def test_invalid_internal_async_payload(harness, payload):
+    processed, fake = harness
+    assert lf.lambda_handler({lf.ASYNC_KEY: payload}, CTX) == {"statusCode": 400}
+    assert processed == [] and fake.calls == []
+
+
+def test_internal_events_work_when_webhook_not_configured(harness, monkeypatch):
+    processed, fake = harness
+    monkeypatch.setattr(lf, "WEBHOOK_SECRET", "")
+    assert lf.lambda_handler({"healthCheck": 1}, CTX) == {"statusCode": 200}
+    assert lf.lambda_handler({lf.ASYNC_KEY: UPDATE}, CTX) == {"statusCode": 200}
     assert processed == [5] and fake.calls == []
 
 
 def test_secret_and_body_checks_happen_before_handoff(harness):
     processed, fake = harness
     assert lf.lambda_handler(envelope(secret=None), CTX)["statusCode"] == 401
-    assert lf.lambda_handler({"body": "{not json", "headers": {"x-telegram-bot-api-secret-token": "s3cret"}}, CTX)["statusCode"] == 400
+    assert lf.lambda_handler({**envelope(secret=None), "body": "{not json"}, CTX)["statusCode"] == 401
+    assert lf.lambda_handler({**envelope(), "body": "{not json"}, CTX)["statusCode"] == 400
     assert lf.lambda_handler(envelope(update={"foo": 1}), CTX)["statusCode"] == 400
     assert processed == [] and fake.calls == []
 

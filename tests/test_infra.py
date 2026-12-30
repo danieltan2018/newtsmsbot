@@ -24,6 +24,18 @@ def test_deploy_environment_subjects_match_oidc_trust():
     assert workflow["jobs"]["deploy"]["if"] == "github.ref == 'refs/heads/main'"
 
 
+def test_webhook_secret_is_required_and_constrained():
+    template = yaml.load((ROOT / "infra/template.yaml").read_text(), Loader=yaml.BaseLoader)
+    parameter = template["Parameters"]["WebhookSecret"]
+    assert parameter["Type"] == "String"
+    assert parameter["NoEcho"] == "true"
+    assert "Default" not in parameter
+    assert parameter["MinLength"] == "1" and parameter["MaxLength"] == "256"
+    assert parameter["AllowedPattern"] == "[A-Za-z0-9_-]+"
+    settings = template["Resources"]["Function"]["Properties"]["Environment"]["Variables"]
+    assert settings["WEBHOOK_SECRET"] == "WebhookSecret"
+
+
 def test_formation_and_join_windows_share_one_setting():
     template = yaml.load((ROOT / "infra/template.yaml").read_text(), Loader=yaml.BaseLoader)
     settings = template["Resources"]["Function"]["Properties"]["Environment"]["Variables"]
@@ -54,9 +66,11 @@ fi
            "ENV": "staging", "CAPTURE": str(capture)}
     subprocess.run(["bash", str(script), *overrides],
                    env=env, check=True, capture_output=True, text=True)
-    parameters = [arg for arg in capture.read_text().splitlines()
-                  if arg.startswith("SentTagWindowSeconds=")]
+    arguments = capture.read_text().splitlines()
+    parameters = [arg for arg in arguments if arg.startswith("SentTagWindowSeconds=")]
     assert parameters == [expected]
+    # No implicit override: CloudFormation retains the existing secret.
+    assert not any(arg.startswith("WebhookSecret=") for arg in arguments)
 
 
 def test_group_lifetime_setting_configured():

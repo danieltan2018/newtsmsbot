@@ -54,7 +54,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 # Public prefix for externally hosted choir videos.
 VIDEOS_URL_PREFIX = os.getenv("VIDEOS_URL_PREFIX", "")
-# Empty disables webhook-secret validation for legacy integrations.
+# Webhook authentication is mandatory for HTTP requests.
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 # Queue Function URL updates before acknowledging Telegram; fall back inline
 # if queueing fails.
@@ -899,19 +899,30 @@ async def tg_bot_main(bot_app, event):
         await bot_app.process_update(update)
 
 
-def _extract_update(event):
-    """Returns (telegram_update_dict, secret_token_header_or_None).
+def _has_valid_webhook_secret(event):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", WEBHOOK_SECRET):
+        return False
+    headers = event.get("headers")
+    if not isinstance(headers, dict):
+        return False
+    tokens = [
+        value for key, value in headers.items()
+        if isinstance(key, str) and key.lower() == "x-telegram-bot-api-secret-token"
+    ]
+    return (
+        len(tokens) == 1 and isinstance(tokens[0], str) and tokens[0].isascii()
+        and hmac.compare_digest(tokens[0], WEBHOOK_SECRET)
+    )
 
-    Supports both the Lambda Function URL / HTTP API envelope ({"body": ...,
-    "headers": ...}) and bare update payloads (useful for direct invoke / testing).
-    """
-    if "body" not in event:
-        return event, None
-    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
-    body = event.get("body") or "{}"
+
+def _extract_update(event):
+    """Decode an authenticated HTTP request body."""
+    body = event.get("body")
+    if not isinstance(body, str):
+        raise ValueError("Expected a text request body")
     if event.get("isBase64Encoded"):
-        body = base64.b64decode(body).decode("utf-8")
-    return json.loads(body), headers.get("x-telegram-bot-api-secret-token")
+        body = base64.b64decode(body, validate=True).decode("utf-8")
+    return json.loads(body)
 
 
 _lambda_client = None
@@ -955,28 +966,36 @@ def _handoff(update, context):
 
 
 def lambda_handler(event, context):
-    if "healthCheck" in event:
-        return {"statusCode": 200}
-    if ASYNC_KEY in event:
-        # Second hop of the handoff: do the actual work.
-        _process(event[ASYNC_KEY], context)
-        return {"statusCode": 200}
-    try:
-        update, token = _extract_update(event)
-    except (ValueError, UnicodeDecodeError):
-        logger.warning("Rejected request with unparseable body")
+    if not isinstance(event, dict):
         return {"statusCode": 400}
-    if WEBHOOK_SECRET and not hmac.compare_digest(token or "", WEBHOOK_SECRET):
-        logger.warning("Rejected request with missing/invalid webhook secret")
-        return {"statusCode": 401}
-    if not isinstance(update, dict) or "update_id" not in update:
-        return {"statusCode": 400}
-    # Only Function URL requests need the handoff; direct / test invocations
-    # without a body envelope process inline.
-    if ASYNC_HANDOFF and "body" in event and context is not None and _handoff(update, context):
+
+    # Function URLs deliver HTTP metadata independently of the request body.
+    # Check this boundary before considering IAM-authorized internal events.
+    if any(key in event for key in ("version", "requestContext", "headers", "body")):
+        if not _has_valid_webhook_secret(event):
+            logger.warning("Rejected request with missing/invalid webhook secret")
+            return {"statusCode": 401}
+        try:
+            update = _extract_update(event)
+        except (ValueError, UnicodeDecodeError):
+            logger.warning("Rejected request with unparseable body")
+            return {"statusCode": 400}
+        if not isinstance(update, dict) or "update_id" not in update:
+            return {"statusCode": 400}
+        if ASYNC_HANDOFF and context is not None and _handoff(update, context):
+            return {"statusCode": 200}
+        _process(update, context)
         return {"statusCode": 200}
-    _process(update, context)
-    return {"statusCode": 200}
+
+    if event == {"healthCheck": 1}:
+        return {"statusCode": 200}
+    if set(event) == {ASYNC_KEY}:
+        update = event[ASYNC_KEY]
+        if not isinstance(update, dict) or "update_id" not in update:
+            return {"statusCode": 400}
+        _process(update, context)
+        return {"statusCode": 200}
+    return {"statusCode": 401}
 
 
 # Exclude edited messages; route unknown commands separately from searches.
