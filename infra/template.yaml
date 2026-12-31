@@ -36,7 +36,9 @@ Parameters:
   WebhookSecret:
     Type: String
     NoEcho: true
-    Default: ""
+    MinLength: 1
+    MaxLength: 256
+    AllowedPattern: "[A-Za-z0-9_-]+"
     Description: >-
       Random string (1-256 chars, A-Za-z0-9_-) passed as secret_token to
       setWebhook. Requests without the matching header are rejected with 401.
